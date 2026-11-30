@@ -546,6 +546,11 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.15** - tests the user lets go with the code they test: `satory question allow-removal Q-NNN --paths <files or
+  test names>` records it on an answered question. The task that solves that question (and only it) may delete or
+  shorten exactly those test files - Dev too, so the solution still builds without the removed code - and their
+  tests may disappear; every other test stays protected by the append-only rule. The planner gets the list with
+  the answer. Before, removing dead code with its tests (a flag nothing reads) could not pass the checks.
 - **1.10.14** - a milestone's e2e run at every width has its own time limit, `milestone_e2e_timeout_minutes` (by
   default 300, at least twice `command_timeout_minutes`), and the build waits for it that long. A run that runs out of
   time without a failed test plans no regression task, only a warning: in AGC-Documents-Signing the 150-minute limit

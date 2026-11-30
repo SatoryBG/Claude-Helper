@@ -45,6 +45,10 @@ or contradicts the SPEC, the task fails and goes back to Dev.
     missing), one line per file: `` - `path/to/file`: test name(s); old → new expectation; source ``,
     where the source is an AC-ID, a SPEC version, a `docs/UI.md` section or the clarification from the
     user.
+- **Tests the user let go** (a question of the task with `allow_removal`: the user decided that these tests
+  go with the code they test, e.g. a removed flag): delete or shorten only the files and tests it names, never
+  others, and list each file in "QA: adapted tests" with the source `removed: Q-NNN`. The check accepts their
+  missing tests; every other test must stay.
 - **A local copy of a helper in an earlier test file** (a function, an arrow function, a nested class such as
   a test host) that the task asks to replace with the shared one: delete only the copy's definition and use
   the shared helper (import it); keep every test, its name, its steps and every assertion outside the

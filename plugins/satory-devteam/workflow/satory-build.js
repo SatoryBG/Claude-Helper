@@ -1295,7 +1295,7 @@ function plannerPrompt(answered, plan) {
   return `Project: ${PROJECT}
 Answered questions to plan (every one goes into a task or into \`resolved\`; the scenario of each is
 in docs/QUESTIONS.md):
-${answered.map(x => `- ${x.id} [${x.kind}, ${x.severity}] ${x.title}\n  Answer: ${x.answer || '(accepted)'}${x.refs && x.refs.length ? `\n  Refs: ${x.refs.join(', ')}` : ''}`).join('\n')}
+${answered.map(x => `- ${x.id} [${x.kind}, ${x.severity}] ${x.title}\n  Answer: ${x.answer || '(accepted)'}${x.refs && x.refs.length ? `\n  Refs: ${x.refs.join(', ')}` : ''}${x.allow_removal && x.allow_removal.length ? `\n  Tests the user lets go with the code (allow_removal - name them in the task description; Dev and QA may delete only these): ${x.allow_removal.join(', ')}` : ''}`).join('\n')}
 
 Milestones: ${(plan.milestones || []).map(m => m.id).join(', ') || '(none)'}
 Tasks not done yet (in plan order):

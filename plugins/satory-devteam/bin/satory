@@ -1724,6 +1724,21 @@ def answering_active(p: Project) -> bool:
 def cmd_question(p: Project, a) -> None:
     p = queue_worktree_main(p)  # the register is the main checkout's, also when run from a queue worktree
     reg = questions_load(p)
+    if a.action == "allow-removal":
+        # the user's explicit decision that some tests go with the code they test (dead code, a removed feature):
+        # the task that solves this question may delete or shorten exactly these test files and lose their tests
+        q = next((x for x in reg["items"] if x["id"] == a.target), None)
+        if not q:
+            raise SatoryError(f"no question {a.target}")
+        if q["status"] in ("open", "deferred", "dismissed"):
+            raise SatoryError(f"{a.target} is {q['status']}: record the user's answer first (question answer)")
+        paths = [x.strip() for x in (a.paths or []) if x.strip()]
+        if not paths:
+            raise SatoryError("allow-removal needs --paths: the test files (globs) or test names")
+        q["allow_removal"] = sorted(set(q.get("allow_removal", [])) | set(paths))
+        questions_save(p, reg)
+        progress(p, f"🗑 {a.target}: the user lets {len(paths)} test file(s)/name(s) go with the code they test")
+        return emit({"ok": True, "id": a.target, "allow_removal": q["allow_removal"]})
     if a.action == "add":
         try:
             new = json.loads(note_input(a) or "[]")
@@ -1774,7 +1789,7 @@ def cmd_question(p: Project, a) -> None:
             items = [q for q in items if not flaky_watching(q)]
         if not a.full:
             items = [q if not a.brief and q["status"] == "open"
-                     else {k: q.get(k) for k in Q_BRIEF + (("answer", "refs") if not a.brief
+                     else {k: q.get(k) for k in Q_BRIEF + (("answer", "refs", "allow_removal") if not a.brief
                                                            and q["status"] == "answered" else ())}
                      for q in items]
         open_items = [q for q in reg["items"] if q["status"] == "open" and not flaky_watching(q)]
@@ -5004,6 +5019,36 @@ HELPER_DEF = re.compile(
 ASSERT_CALL = re.compile(r"\bexpect\s*\(|\bAssert\.|\bassert\w*\s*\(|\.Should\(\)|\bVerify\s*\(")
 
 
+def approved_removals(p: Project, tid: str) -> list[tuple[str, str]]:
+    """(question id, pattern) of the tests the user let go (question allow-removal) for the questions this task
+    solves: a pattern is a test file glob or a part of a test name."""
+    try:
+        t = p.task(p.plan(), tid)
+    except Exception:
+        return []
+    mine = set(t.get("questions") or [])
+    if not mine:
+        return []
+    return [(q["id"], x) for q in questions_load(p)["items"] if q["id"] in mine for x in q.get("allow_removal") or []]
+
+
+def removal_for_path(removals: list, path: str) -> str:
+    """The question that lets this test file be deleted or shortened, or ''."""
+    return next((qid for qid, pat in removals if "/" in pat and matches(path, [pat])), "")
+
+
+def removal_for_name(removals: list, name: str) -> str:
+    """The question that lets this test (by its listed name) go: its file's stem or a part of its name."""
+    for qid, pat in removals:
+        key = Path(pat).name if "/" in pat else pat
+        if "*" in key or "?" in key:
+            continue
+        stem = key.split(".")[0] if "/" in pat else key
+        if (stem and stem in name) or key in name:
+            return qid
+    return ""
+
+
 def shared_helper_swap(p: Project, base: str, path: str) -> list[str]:
     """The names of the local helpers a shortened test file of an earlier task gave up for the shared ones,
     or [] when the file lost anything else. Allowed only when no test declaration was removed (and the file
@@ -5053,10 +5098,15 @@ def qa_rules(p: Project, tid: str, rnd: int, st: dict, task_file: str, apply: bo
     adapted = adapted_tests(p.root / task_file)
     adapted_used = []
     rules = []
+    removals = approved_removals(p, tid)
     for path, status in sorted(changed_files(p, ck).items()):
         if not matches(path, tests) or not p.git_ok("cat-file", "-e", f"{ck}:{path}"):
             continue
         in_base = p.git_ok("cat-file", "-e", f"{base}:{path}")
+        by = removal_for_path(removals, path) if in_base or status == "D" else ""
+        if by:  # the user let these tests go with the code (question allow-removal)
+            adapted_used.append(f"{path} - {'deleted' if status == 'D' else 'shortened'}, allowed by {by}")
+            continue
         if status == "D":
             rules.append(f"{path}: deleted test file - restored")
         elif in_base:
@@ -5087,6 +5137,12 @@ def qa_rules(p: Project, tid: str, rnd: int, st: dict, task_file: str, apply: bo
     listed, names = test_names(p, tid, rnd)
     known = set(st.get("known_tests", []))
     missing = sorted(known - names) if listed else []
+    if missing and removals:
+        let_go = [x for x in missing if removal_for_name(removals, x)]
+        if let_go:
+            adapted_used.append(f"{len(let_go)} test(s) removed with the user's approval: "
+                                + "; ".join(let_go[:5]) + (" …" if len(let_go) > 5 else ""))
+            missing = [x for x in missing if x not in let_go]
     # a case of a parameterised test carries its data in its name: an adaptation listed in "QA: adapted
     # tests" that changes the data renames the case. It is allowed while the test method still has cases.
     methods = {x.split("(", 1)[0] for x in names}
@@ -5246,6 +5302,8 @@ def cmd_step(p: Project, a) -> None:
         st.pop("resume_at", None)
 
     if a.step == "after-dev":
+        dev_removals = approved_removals(p, tid)
+
         def allowed(path, status):
             if matches(path, PROTECTED):
                 if a.owner == "devops" and path == ".satory/project.json":
@@ -5254,6 +5312,8 @@ def cmd_step(p: Project, a) -> None:
             if matches(path, tests):
                 if a.owner == "devops" and not p.git_ok("cat-file", "-e", f"{base}:{path}"):
                     return None  # bootstrap may create test infrastructure, never change existing tests
+                if removal_for_path(dev_removals, path):
+                    return None  # the user let these tests go with the code Dev removes (they would not build)
                 return "tests belong to QA"
             return None
         violations = guard(p, ck, allowed)
@@ -6515,7 +6575,8 @@ def main() -> None:
 
     s = sub.add_parser("question")
     s.add_argument("action", choices=["add", "list", "answer", "plan", "reviewed", "ux-reviewed", "register", "flush",
-                                      "session", "wait"])
+                                      "session", "wait", "allow-removal"])
+    s.add_argument("--paths", nargs="*", help="allow-removal: the test files (globs) or test names the user lets go")
     s.add_argument("target", nargs="?", help="question id (answer, plan), milestone (reviewed) or begin|end|status (session)")
     s.add_argument("--timeout", type=int, help="wait: seconds at most")
     s.add_argument("--source")
