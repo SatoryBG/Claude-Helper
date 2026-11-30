@@ -185,6 +185,8 @@ class Project:
 
     def cmd_timeout(self) -> int:
         """Seconds one command (build, test, e2e) may run; a growing e2e suite needs more."""
+        if getattr(self, "timeout_minutes", None):  # a step with its own limit (the milestone's e2e run)
+            return max(60, int(self.timeout_minutes * 60))
         try:
             return max(60, int(float(self.config.get("command_timeout_minutes", CMD_TIMEOUT / 60)) * 60))
         except (TypeError, ValueError):
@@ -3215,6 +3217,15 @@ def cmd_wait(p: Project, a) -> None:
 BUSY = re.compile(r"playwright test|vitest|dotnet (test|build|ef)|npm (ci|run|test)|npx tsc|semgrep|gitleaks")
 
 
+def milestone_e2e_minutes(p: Project) -> int:
+    """The time limit of a milestone's e2e run at every width: milestone_e2e_timeout_minutes, by default 300 (at least
+    twice command_timeout_minutes)."""
+    try:
+        return max(30, int(float(p.config.get("milestone_e2e_timeout_minutes"))))
+    except (TypeError, ValueError):
+        return max(300, 2 * p.cmd_timeout() // 60)
+
+
 def cmd_milestone_e2e(p: Project, a) -> None:
     """The whole e2e suite at every width at the end of a milestone, when the tasks run it at fewer (two levels).
     Run on main between two tasks; a failure lists the failed tests for the regression task of the workflow."""
@@ -3236,8 +3247,20 @@ def cmd_milestone_e2e(p: Project, a) -> None:
     up = staging_ensure(p)
     if not up.get("ok"):
         return emit({"ok": False, "milestone": a.milestone, "error": f"staging does not start: {up.get('log')}"})
-    g = e2e_run(p, a.milestone, 0, p.commands("e2e"), "e2e-every-width", whole=True)
+    # the whole suite at every width runs several times longer than a task's run: its own limit, not
+    # command_timeout_minutes (in AGC-Documents-Signing 9607 tests on a loaded machine needed about 170 minutes)
+    limit = milestone_e2e_minutes(p)
+    p.timeout_minutes = limit
+    try:
+        g = e2e_run(p, a.milestone, 0, p.commands("e2e"), "e2e-every-width", whole=True)
+    finally:
+        p.timeout_minutes = None
     failed = g.get("failed_tests", [])
+    if g.get("exit") == 124 and not failed:
+        progress(p, f"⚠ {a.milestone}: whole e2e suite at every width ran out of time ({limit} min) before it ended - "
+                    "no failed test, nothing to fix (milestone_e2e_timeout_minutes in .satory/project.json)")
+        return emit({"ok": False, "milestone": a.milestone, "failed_tests": [], "log": g.get("log"), "timeout": True,
+                     "timeout_minutes": limit})
     if g.get("ok") or failed:  # a run that named no failure and did not pass (a broken command) is not kept
         p.state = load_json(p.state_path, p.state)  # other steps may have written the state during the long run
         p.state.setdefault("milestone_e2e", {})[a.milestone] = {
@@ -3983,6 +4006,7 @@ def cmd_plan(p: Project, a) -> None:
               "milestone_review_wait_blocked": p.config.get("milestone_review_wait_blocked", False) is True,
               "ux_review": p.config.get("ux_review", True) is not False,
               "polish_task": p.config.get("polish_task", True) is not False,
+              "milestone_e2e_timeout_minutes": milestone_e2e_minutes(p),
               "design_step": p.config.get("design_step", True) is not False,
               # agents without a result one after another (a logged-out session, the API down): the build stops
               "api_stop_after": int(p.config.get("api_stop_after", 3) or 0),

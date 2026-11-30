@@ -546,6 +546,10 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.14** - a milestone's e2e run at every width has its own time limit, `milestone_e2e_timeout_minutes` (by
+  default 300, at least twice `command_timeout_minutes`), and the build waits for it that long. A run that runs out of
+  time without a failed test plans no regression task, only a warning: in AGC-Documents-Signing the 150-minute limit
+  stopped the M7 run at 89% on a loaded machine and planned a task with 0 failing tests.
 - **1.10.13** - a milestone's e2e run at every width is kept with the commit it tested; when the review runs again
   (it was stopped, paused or cut off before its end) and main changed since only in documents and `.satory/`, the
   run is reused instead of repeated (about 2 hours in AGC-Documents-Signing), and its regression task is not

@@ -555,14 +555,14 @@ function captured(full, id) {
 
 // Waits for a captured step with `satory wait`, in calls short enough to never leave the foreground.
 // Returns the step's own JSON, or {wait: 'not_started' | 'died', error} from the CLI.
-async function collect(id, label, phase) {
+async function collect(id, label, phase, calls = WAIT_CALLS) {
   const prompt = runPrompt(`SATORY_RELAY=1 ${BIN} --project ${q(PROJECT)} wait ${id} --timeout ${WAIT_SECONDS}`)
-  for (let i = 1; i <= WAIT_CALLS; i++) {
+  for (let i = 1; i <= calls; i++) {
     const w = await spawn('runner', prompt, { phase, label: `satory wait ${label} (${i})`, model: MODELS.runner, schema: RUN_SCHEMA })
     const res = w ? parseOut(w.stdout) : undefined
     if (res && res.wait !== 'pending') return res
   }
-  throw new Error(`satory ${label}: no result after waiting ${Math.round(WAIT_CALLS * WAIT_SECONDS / 60)} minutes - see .satory/run/sh/${id}.*`)
+  throw new Error(`satory ${label}: no result after waiting ${Math.round(calls * WAIT_SECONDS / 60)} minutes - see .satory/run/sh/${id}.*`)
 }
 
 
@@ -666,7 +666,7 @@ function notePrompt(note) {
     `Do not type, copy, quote or change it, and do not put it into the command.\n\nSATORY-NOTE ${id} BEGIN\n${note}\nSATORY-NOTE ${id} END` }
 }
 
-async function sh(cmd, { phase, label, note, long = false } = {}) {
+async function sh(cmd, { phase, label, note, long = false, waitCalls = WAIT_CALLS } = {}) {
   const base = `SATORY_RELAY=1 ${BIN}${PROJECT ? ` --project ${q(PROJECT)}` : ''} ${cmd}`
   const id = PROJECT ? `${++SH_SEQ}-${cmd.split(' ').slice(0, 3).join('-').replace(/[^\w.-]/g, '')}` : null
   const opts = { phase, label: `satory ${label || cmd}`, model: long ? MODELS.runnerLong : MODELS.runner, schema: RUN_SCHEMA }
@@ -696,7 +696,7 @@ async function sh(cmd, { phase, label, note, long = false } = {}) {
   for (let attempt = 1; ; attempt++) {
     const r = await spawn('runner', prompt, opts)
     let res = r ? parseOut(r.stdout) : undefined
-    if (res === undefined && id) res = await collect(id, label || cmd, phase)
+    if (res === undefined && id) res = await collect(id, label || cmd, phase, waitCalls)
     // run again only when the command surely did not run, never twice: no result, or a negative exit code
     // with no JSON (no real exit code - the runner did not call Bash, e.g. it refused)
     const notRun = id ? res && res.wait === 'not_started' : !r || (res === undefined && r.exit_code < 0)
@@ -1242,8 +1242,15 @@ async function reviewMilestones(plan) {
     const held = tasks.filter(t => t.status === 'blocked').map(t => t.id)
     if (held.length) log(`🔎 ${m}: reviewed without its blocked task(s) ${held.join(', ')} - they are not done, the rest of the milestone is`)
     try {
-      const e2e = await sh(`milestone-e2e ${m}`, { phase: 'Milestone review', label: `e2e every width ${m}`, long: true })
-      if (e2e && !e2e.skipped && !e2e.ok && !(e2e.failed_tests || []).length && !e2e.log) {
+      // its own time limit (milestone_e2e_timeout_minutes, 300 by default), longer than one task's: wait past it
+      const mins = Number(plan.milestone_e2e_timeout_minutes) || 300
+      const e2e = await sh(`milestone-e2e ${m}`, { phase: 'Milestone review', label: `e2e every width ${m}`, long: true,
+        waitCalls: Math.max(WAIT_CALLS, Math.ceil((mins + 20) * 60 / WAIT_SECONDS)) })
+      if (e2e && e2e.timeout) {
+        // cut off by the time limit with no failed test: nothing to fix, so no regression task (in AGC-Documents-Signing
+        // a run stopped at 89% by the 150-minute limit planned a task with 0 failing tests)
+        log(`⚠ ${m}: the e2e run at every width ran out of time (${e2e.timeout_minutes} min) before it ended; no task planned - the next milestone runs it again`)
+      } else if (e2e && !e2e.skipped && !e2e.ok && !(e2e.failed_tests || []).length && !e2e.log) {
         // the step failed without naming a test or a log (the CLI itself failed): no task without its content
         log(`⚠ The e2e run at every width after ${m} gave no result (${e2e.error || 'no failed tests, no log'}); no task planned - look at the step's log under .satory/run/sh/`)
       } else if (e2e && !e2e.skipped && !e2e.ok) {
