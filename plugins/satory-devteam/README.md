@@ -546,6 +546,11 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.12** - QA may shorten a test file of an earlier task when it only replaces a local copy of a helper (a
+  function, an arrow function, a nested class such as a test host) with the shared one: no test declaration is
+  removed, every removed assertion belongs to the removed definition and the helper is still called in the file.
+  It is listed in "QA: adapted tests" as `shared helper: <name> from <file>`. Before, the append-only rule restored
+  every such file, so code health tasks could not remove duplicated test helpers.
 - **1.10.11** - an e2e retry runs the failed tests by their names (files, `--grep` of the titles, their projects)
   and `--last-failed` only when they cannot be named: a milestone's every-width run found no `.last-run.json`, and
   its rerun of 8 failed tests ran all 9328 tests one after another (about 3 hours). `commands.e2e_retry` still decides.

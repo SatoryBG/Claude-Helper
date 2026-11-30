@@ -4950,6 +4950,54 @@ def merge_case_counts(st: dict, names) -> None:
         best[m] = max(best.get(m, 0), n)
 
 
+# A helper defined in a test file: a TS/JS function or arrow function, a C# method or a nested class/record.
+HELPER_DEF = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"
+    r"|^\s*(?:export\s+)?(?:const|let)\s+(\w+)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*(?::[^=]+)?=>"
+    r"|^\s*(?:(?:public|internal|private|protected|static|async|sealed|file|readonly|override|virtual)\s+)+"
+    r"[\w<>\[\],.?]+(?:\s*<[^>]*>)?\s+(\w+)\s*\("
+    r"|^\s*(?:(?:public|internal|private|protected|static|sealed|file|abstract|partial)\s+)*(?:class|record)\s+(\w+)",
+    re.M)
+ASSERT_CALL = re.compile(r"\bexpect\s*\(|\bAssert\.|\bassert\w*\s*\(|\.Should\(\)|\bVerify\s*\(")
+
+
+def shared_helper_swap(p: Project, base: str, path: str) -> list[str]:
+    """The names of the local helpers a shortened test file of an earlier task gave up for the shared ones,
+    or [] when the file lost anything else. Allowed only when no test declaration was removed (and the file
+    has as many as before), every removed assertion sits in a hunk that removes a helper's definition, and
+    each removed helper is still called in the file (it now comes from the shared file, not deleted).
+    In AGC-Documents-Signing the code health task after M6 had to replace about 80 local copies of e2e helpers
+    and seven copies of RunningWorker; the append-only rule restored every shortened file (Q-825, Q-863)."""
+    try:
+        old = p.git("show", f"{base}:{path}")
+        new = (p.root / path).read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+    if len(TEST_DECL.findall(new)) < len(TEST_DECL.findall(old)):
+        return []
+    diff = p.git("diff", "-U0", base, "--", path)
+    helpers: list[str] = []
+    for hunk in re.split(r"^@@[^\n]*\n", diff, flags=re.M)[1:]:
+        removed = [x[1:] for x in hunk.splitlines() if x.startswith("-") and not x.startswith("---")]
+        added = [x[1:] for x in hunk.splitlines() if x.startswith("+") and not x.startswith("+++")]
+        gone = "\n".join(removed)
+        if TEST_DECL.search(gone):
+            return []
+        names = [next(g for g in m.groups() if g) for m in HELPER_DEF.finditer(gone)]
+        lost_asserts = len(ASSERT_CALL.findall(gone)) - len(ASSERT_CALL.findall("\n".join(added)))
+        # outside a removed helper a hunk may only replace lines (a call of the shared helper, an import)
+        if not names and (lost_asserts > 0 or len(removed) > len(added)):
+            return []
+        helpers += names[:1]  # the outermost definition of the hunk; the members of a removed class go with it
+    if not helpers:
+        return []
+    defined_now = {next(g for g in m.groups() if g) for m in HELPER_DEF.finditer(new)}
+    swapped = [n for n in dict.fromkeys(helpers) if n not in defined_now]
+    if not swapped or any(not re.search(rf"\b{re.escape(n)}\b", new) for n in swapped):
+        return []
+    return swapped
+
+
 def qa_rules(p: Project, tid: str, rnd: int, st: dict, task_file: str, apply: bool) -> tuple:
     """The append-only rule for tests after QA: (rules broken, adapted files used, listed, test names).
     With apply the offending files go back to the pre-QA state (the check after QA); without it nothing
@@ -4976,6 +5024,11 @@ def qa_rules(p: Project, tid: str, rnd: int, st: dict, task_file: str, apply: bo
                 added = int(numstat[0]) if numstat[0].isdigit() else 0
                 if added >= int(numstat[1]):  # an adaptation replaces lines, it never removes tests
                     adapted_used.append(f"{path} - {adapted[path]}")
+                    continue
+                shared = shared_helper_swap(p, base, path)
+                if shared:  # a local copy of a helper replaced by the shared one: shorter, same tests
+                    adapted_used.append(f"{path} - {adapted[path]} (local copy of {', '.join(shared)} "
+                                        "replaced by the shared helper)")
                     continue
                 rules.append(f"{path}: listed in \"QA: adapted tests\", but it lost lines ({numstat[1]} deleted, "
                              f"{added} added) - an adaptation may only change expectations, never remove "

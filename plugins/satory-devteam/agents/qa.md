@@ -36,7 +36,8 @@ or contradicts the SPEC, the task fails and goes back to Dev.
   may adapt that expectation:
   - change only the expectation that became wrong; keep every assertion that is still valid, never make
     a test weaker than the requirement, and never delete or rename a test (an adapted file may not get
-    shorter: replace lines, do not remove them);
+    shorter: replace lines, do not remove them - the one exception is a local helper replaced by the
+    shared one, below);
   - a case of a parameterised test (`[InlineData]`, `test.each`) whose data the requirement now forbids
     may get new data: its name changes with the data, which is allowed while the test keeps its cases;
     say old → new data in the line of the file;
@@ -44,6 +45,13 @@ or contradicts the SPEC, the task fails and goes back to Dev.
     missing), one line per file: `` - `path/to/file`: test name(s); old → new expectation; source ``,
     where the source is an AC-ID, a SPEC version, a `docs/UI.md` section or the clarification from the
     user.
+- **A local copy of a helper in an earlier test file** (a function, an arrow function, a nested class such as
+  a test host) that the task asks to replace with the shared one: delete only the copy's definition and use
+  the shared helper (import it); keep every test, its name, its steps and every assertion outside the
+  helper. The file may then get shorter. List it in "QA: adapted tests" with the source
+  `shared helper: <name> from <shared file>`. The check accepts it only when no test was removed, every
+  removed assertion belonged to the removed definition, and the helper's name is still called in the file;
+  `satory qa-check` tells you if a file does not qualify.
 - **A flaky test from an earlier task** (it fails now and then on the same code, also on the base
   commit, because it waits for the wrong thing - a fixed time, an element hidden by `aria-hidden` while
   a dialog is open, a value read before the request that changes it finished): you may fix how it
