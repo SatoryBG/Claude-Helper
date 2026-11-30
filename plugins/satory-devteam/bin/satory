@@ -3220,11 +3220,30 @@ def cmd_milestone_e2e(p: Project, a) -> None:
     Run on main between two tasks; a failure lists the failed tests for the regression task of the workflow."""
     if not p.e2e_quick_commands():
         return emit({"ok": True, "skipped": True, "milestone": a.milestone})
+    # the run is kept per milestone with the commit it tested: a review stopped after it (a stop, a usage pause, a
+    # crash) and run again reuses it while main changed only in documents and .satory/ (the queue merges SPEC
+    # changes during a review). In AGC-Documents-Signing a stop after the 2-hour run would have repeated it.
+    head = p.git("rev-parse", "HEAD").strip()
+    runs = p.state.setdefault("milestone_e2e", {})
+    prev = runs.get(a.milestone) or {}
+    if prev.get("sha") and p.git_ok("cat-file", "-e", f"{prev['sha']}^{{commit}}"):
+        changed = [x for x in p.git("diff", "--name-only", prev["sha"], head).splitlines() if x.strip()]
+        if not [x for x in changed if not is_document(x)]:
+            progress(p, f"{'✓' if prev.get('ok') else '✗'} {a.milestone}: whole e2e suite at every width - the run of "
+                        f"{prev.get('at', '?')} on {prev['sha'][:12]} is reused (since then only documents changed)")
+            return emit({"ok": prev.get("ok", False), "milestone": a.milestone, "failed_tests": prev.get("failed_tests", []),
+                         "log": prev.get("log"), "flaky": prev.get("flaky", []), "reused": prev["sha"]})
     up = staging_ensure(p)
     if not up.get("ok"):
         return emit({"ok": False, "milestone": a.milestone, "error": f"staging does not start: {up.get('log')}"})
     g = e2e_run(p, a.milestone, 0, p.commands("e2e"), "e2e-every-width", whole=True)
     failed = g.get("failed_tests", [])
+    if g.get("ok") or failed:  # a run that named no failure and did not pass (a broken command) is not kept
+        p.state = load_json(p.state_path, p.state)  # other steps may have written the state during the long run
+        p.state.setdefault("milestone_e2e", {})[a.milestone] = {
+            "sha": head, "at": now(), "ok": bool(g.get("ok")), "failed_tests": failed,
+            "log": g.get("log"), "flaky": g.get("flaky", [])}
+        p.save_state()
     progress(p, f"{'✓' if g['ok'] else '✗'} {a.milestone}: whole e2e suite at every width"
                 + ("" if g["ok"] else f" - {len(failed) or 'some'} test(s) fail, a task fixes them"))
     emit({"ok": g["ok"], "milestone": a.milestone, "failed_tests": failed, "log": g.get("log"),

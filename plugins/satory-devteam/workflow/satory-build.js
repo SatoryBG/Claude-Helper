@@ -1099,6 +1099,9 @@ async function widthsTask(m, res, plan) {
   const next = plan.tasks.find(t => t.status === 'todo')
   const failed = res.failed_tests || []
   const bg = LANG === 'bg'
+  // a reused run (the review was stopped after it) may already have its task: never plan it twice
+  const titles = [`Регресии на всички ширини след ${m}`, `Regressions at every width after ${m}`]
+  if (res.reused && plan.tasks.some(t => titles.includes(t.title))) return
   const ok = bg ? 'Всички e2e тестове минават на всички ширини' : 'The whole e2e suite passes at every width'
   const task = {
     ref: `widths-${m}`, milestone: next ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [], questions: [],

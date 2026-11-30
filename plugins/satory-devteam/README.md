@@ -546,6 +546,10 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.13** - a milestone's e2e run at every width is kept with the commit it tested; when the review runs again
+  (it was stopped, paused or cut off before its end) and main changed since only in documents and `.satory/`, the
+  run is reused instead of repeated (about 2 hours in AGC-Documents-Signing), and its regression task is not
+  planned twice.
 - **1.10.12** - QA may shorten a test file of an earlier task when it only replaces a local copy of a helper (a
   function, an arrow function, a nested class such as a test host) with the shared one: no test declaration is
   removed, every removed assertion belongs to the removed definition and the helper is still called in the file.
