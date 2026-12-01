@@ -546,6 +546,11 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.16** - a task unblocked while the build runs is taken again in the same run (`task unblock` marks it, the
+  build compares the mark with the one it took the task with); before, it waited for the next run. And satory
+  deletes the whole test files the user let go (`question allow-removal` with an exact path) itself, before Dev's
+  checks: the permission classifier of Claude Code refuses an agent's `rm` of a test file as destructive, so the
+  build failed and the task was blocked. Lines inside approved files (a glob) stay with QA.
 - **1.10.15** - tests the user lets go with the code they test: `satory question allow-removal Q-NNN --paths <files or
   test names>` records it on an answered question. The task that solves that question (and only it) may delete or
   shorten exactly those test files - Dev too, so the solution still builds without the removed code - and their

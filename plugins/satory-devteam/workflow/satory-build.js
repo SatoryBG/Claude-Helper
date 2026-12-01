@@ -1727,10 +1727,13 @@ ${SUITE_HINT}${(full.stuck || []).length ? `\n\n${stuckHint(full.stuck)}` : ''}`
 const started = (plan, m) => !m || plan.tasks.some(x => x.milestone === m && (x.status === 'done' || x.status === 'in_progress'))
 
 // held: open critical questions keep the milestones that have not started yet from starting
+// attempted: id -> the task's "unblocked" mark when it was taken; a task unblocked since then (the user answered
+// while the build ran) is taken again in the same run - in AGC-Documents-Signing T-152 waited for the next run
 function pickNext(plan, attempted, held = false) {
   const status = Object.fromEntries(plan.tasks.map(t => [t.id, t.status]))
+  const fresh = t => !attempted.has(t.id) || (t.unblocked || '') !== attempted.get(t.id)
   const ready = plan.tasks.filter(t =>
-    (t.status === 'todo' || t.status === 'in_progress') && !attempted.has(t.id) &&
+    (t.status === 'todo' || t.status === 'in_progress') && fresh(t) &&
     (!MILESTONE || t.milestone === MILESTONE) &&
     (!held || started(plan, t.milestone)) &&
     t.depends_on.every(d => status[d] === 'done'))
@@ -1972,7 +1975,7 @@ await designNow()
 await uxNow()
 
 const results = []
-const attempted = new Set()
+const attempted = new Map()
 let stopped = null, waiting = null, stoppedUsage = null
 while (results.length < MAX_TASKS) {
   if (API_STOP) { stopped = API_STOP; break }  // an API stop during the steps between tasks
@@ -1994,7 +1997,7 @@ while (results.length < MAX_TASKS) {
     }
     break
   }
-  attempted.add(t.id)
+  attempted.set(t.id, t.unblocked || '')
   log(`▶ ${t.id} - ${t.title}`)
   try {
     results.push(await runTask(t))

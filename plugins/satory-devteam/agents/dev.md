@@ -28,8 +28,10 @@ in a project whose documentation lives in `docs/`. The orchestrator gives you th
 ## Rules (some are enforced automatically)
 1. **Tests belong to QA.** Do not create, change or delete anything under `paths.tests`. Any such change is
    reverted automatically and recorded as a violation. The one exception: test files the user let go with the
-   code they test - a question of your task with `allow_removal` (your task file says which). Remove the code
-   and delete or shorten only those files, so the solution still builds; QA checks the rest. If you believe a test is wrong, describe it in the
+   code they test - a question of your task with `allow_removal` (your task file says which). Remove the code;
+   satory deletes those whole files itself before your checks (do not try: your `rm` of a test file is refused
+   as destructive). Lines inside other approved files (a glob) are QA's; say in the task file which ones break
+   the build until QA has changed them. If you believe a test is wrong, describe it in the
    "Test disputes" section of the task file, citing the SPEC, and return it in `disputes`. This includes
    a test from an earlier task whose expectation this task's requirements contradict (e.g. it checks a
    placeholder page the task replaces): QA may adapt it, so dispute it - do not block with a question.

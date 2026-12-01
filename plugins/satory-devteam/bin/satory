@@ -3981,6 +3981,8 @@ def plan_task_json(p: Project, t: dict, by_id: dict, brief: bool, reviewed: set 
                 "depends_on": []}
     out = {"id": t["id"], "title": t["title"], "owner": t["owner"], "milestone": t.get("milestone"),
            "depends_on": t.get("depends_on", []), "ui": t.get("ui"), "status": status}
+    if t.get("unblocked"):  # the build takes a task unblocked after it tried it again in the same run
+        out["unblocked"] = t["unblocked"]
     if not brief:
         out["source"] = task_source(t, by_id)
     return out
@@ -5032,6 +5034,23 @@ def approved_removals(p: Project, tid: str) -> list[tuple[str, str]]:
     return [(q["id"], x) for q in questions_load(p)["items"] if q["id"] in mine for x in q.get("allow_removal") or []]
 
 
+def delete_approved_tests(p: Project, tid: str, removals: list) -> list[str]:
+    """Deletes the whole test files the user let go (an exact path, no glob) that are still there, before Dev's checks:
+    the code they test is gone, so they would not build. The agents cannot do it: in AGC-Documents-Signing the
+    permission classifier of Claude Code refused Dev's `rm` of two approved files as a destructive action, the build
+    failed and T-152 was blocked. Changes inside files (a glob of approved files) stay with QA."""
+    done = []
+    for qid, pat in removals:
+        if "/" not in pat or any(c in pat for c in "*?["):
+            continue
+        f = p.root / pat
+        if f.is_file():
+            f.unlink()
+            done.append(pat)
+            progress(p, f"🗑 {tid}: {pat} deleted with the user's approval ({qid})")
+    return done
+
+
 def removal_for_path(removals: list, path: str) -> str:
     """The question that lets this test file be deleted or shortened, or ''."""
     return next((qid for qid, pat in removals if "/" in pat and matches(path, [pat])), "")
@@ -5303,6 +5322,7 @@ def cmd_step(p: Project, a) -> None:
 
     if a.step == "after-dev":
         dev_removals = approved_removals(p, tid)
+        removed_now = delete_approved_tests(p, tid, dev_removals)
 
         def allowed(path, status):
             if matches(path, PROTECTED):
@@ -5327,6 +5347,8 @@ def cmd_step(p: Project, a) -> None:
             gates.update(dev_recheck(p, tid, rnd, st))
             ok = all(g["ok"] for g in gates.values())
         extra = [f"- Violation: {v}" for v in violations]
+        if removed_now:
+            extra.append(f"- Deleted by satory with the user's approval: {', '.join(removed_now)}")
         if formatted:
             extra.append(f"- Formatted by satory (layout only): {', '.join(formatted[:20])}")
         extra += [f"- Check {k}: {'✓' if g['ok'] else '✗'}{' (skipped)' if g.get('skipped') else ''}"
@@ -5848,6 +5870,7 @@ def cmd_task_unblock(p: Project, a) -> None:
         t.setdefault("clarifications", []).append({"date": now("%Y-%m-%d"), "text": answer})
     t["status"] = "todo"
     t.pop("blocked_reason", None)
+    t["unblocked"] = now()
     p.save_plan(plan)
     if tid in p.state["tasks"]:
         p.state["tasks"][tid]["rounds"] = 0
