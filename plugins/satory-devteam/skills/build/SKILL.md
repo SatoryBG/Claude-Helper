@@ -94,6 +94,13 @@ Summarise the result:
   `/login` (or wait for the limit or the API) and then `/satory-devteam:build` - the task resumes from its branch;
 - `stopped_on_usage`, if any: the user chose to stop at the usage pause; say where it stopped and that
   `/satory-devteam:build` goes on from there (after the limit resets);
+- `upgrade`, if any (`{own, installed}`): a newer satory was installed while the build ran, and the build stopped at
+  a boundary between two tasks to go on with it. Do not ask: start it again at once with the new version - run
+  `python3 <bin> --project <root> version` with the old bin, take `installed_path`, and do step 2 with
+  `<installed_path>/bin/satory` and `<installed_path>/agents` (`roleFiles: true`), and the Monitor with the new
+  bin. Tell the user in one line that the build now runs the new version. While a build of another version runs,
+  a command you run by hand that changes the project's data goes to the build's CLI by itself (a note on stderr says
+  so); a command the old version does not have waits for this switch;
 - remaining tasks and what they wait for;
 - `questions`: the open questions for the user (and how many are critical), collected without stopping
   the work → `/satory-devteam:status` whenever it suits the user;

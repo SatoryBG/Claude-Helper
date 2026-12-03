@@ -40,6 +40,32 @@ VERDICT_MARK = {"pass": "✓", "approve": "✓", "ok": "✓", "done": "✓",
                 "fail": "✗", "changes_requested": "✗", "gate-fail": "✗",
                 "blocked": "⛔", "unblocked": "↻", "release": "🚀", "dropped": "🗑"}
 SATORY_HOME = Path(__file__).resolve().parent.parent
+BUILD_MARK = "build.json"  # the version and CLI of the running build, written by its steps (SATORY_RELAY=1)
+
+
+def own_version() -> str:
+    try:
+        return str(json.loads((SATORY_HOME / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"])
+    except (OSError, ValueError, KeyError):
+        return "?"
+
+
+def installed_plugin() -> dict | None:
+    """The satory-devteam Claude Code has installed now ({"version", "path"}), or None."""
+    f = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "plugins" / "installed_plugins.json"
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for k, v in (data.get("plugins") or {}).items():
+        if k.split("@")[0] == "satory-devteam" and v:
+            e = v[0] if isinstance(v, list) else v
+            return {"version": str(e.get("version") or ""), "path": e.get("installPath")}
+    return None
+
+
+def vkey(v) -> tuple:
+    return tuple(int(x) if x.isdigit() else -1 for x in re.split(r"[.+-]", str(v or ""))[:3])
 
 
 class SatoryError(Exception):
@@ -2079,8 +2105,10 @@ def merged_status(p: Project, t: dict) -> str:
 
 
 def live_tasks(plan: dict) -> list[dict]:
-    """The tasks of the plan without the dropped ones (`task drop`: no longer needed, kept only for the record)."""
-    return [t for t in plan.get("tasks", []) if t.get("status") != "dropped"]
+    """The tasks of the plan without the dropped ones (`task drop`: no longer needed, kept only for the record),
+    nor those with a status this version does not know (written by a newer satory): they are skipped with a
+    warning in `plan json`, so an older build never stops on a plan a newer CLI wrote."""
+    return [t for t in plan.get("tasks", []) if t.get("status", "todo") in STATUSES and t.get("status") != "dropped"]
 
 
 def done_count(p: Project, plan: dict) -> str:
@@ -2104,8 +2132,7 @@ def validate_plan(plan: dict) -> list[str]:
             errors.append(f"{tid}: owner must be one of {OWNERS}")
         if "ui" in t and not isinstance(t["ui"], bool):
             errors.append(f"{tid}: ui must be true or false")
-        if t.get("status", "todo") not in STATUSES:
-            errors.append(f"{tid}: bad status {t.get('status')}")
+        # an unknown status is not an error (a newer satory may have written it): plan json skips the task
         if milestones and t.get("milestone") not in milestones:
             errors.append(f"{tid}: unknown milestone {t.get('milestone')}")
         for dep in t.get("depends_on", []):
@@ -2175,7 +2202,7 @@ def render_plan(p: Project, plan: dict) -> None:
         for t in tasks:
             lines.append(f"| {t['id']} | {t['title']} | {t['owner']} | "
                          f"{', '.join(t.get('depends_on', [])) or '-'} | {task_source(t, by_id)} | "
-                         f"{STATUS_LABEL[merged_status(p, t)]} |")
+                         f"{STATUS_LABEL.get(merged_status(p, t), merged_status(p, t))} |")
         lines.append("")
     lines += ["Source: `plan` - the architect's plan; `request` - a request from the user; `M2 review` - the "
               "milestone review; `T-0xx` - found by Dev, the Reviewer or QA in that task; `flaky test` - an e2e "
@@ -3193,7 +3220,72 @@ def cmd_workflow(p: Project, a) -> None:
     shutil.copy(src, dst)
     shutil.rmtree(p.run / "sh", ignore_errors=True)  # captured steps of the previous run
     (p.run / STOP_REQUEST).unlink(missing_ok=True)  # a stop asked for the previous run
-    emit({"ok": True, "script": str(dst), "root": str(p.root)})
+    (p.run / BUILD_MARK).unlink(missing_ok=True)  # the build launched now writes its own version
+    emit({"ok": True, "script": str(dst), "root": str(p.root), "version": own_version()})
+
+
+def build_mark(p: Project) -> None:
+    """A step of the build (SATORY_RELAY=1) records the version and the CLI the build runs with, at most once a
+    minute: a command run beside it by another version goes to that CLI (see delegate_to_build)."""
+    f = p.run / BUILD_MARK
+    cur = load_json(f, {}) if f.exists() else {}
+    me = str(Path(__file__).resolve())
+    if cur.get("bin") == me and time.time() - float(cur.get("ts") or 0) < 60:
+        return
+    p.run.mkdir(parents=True, exist_ok=True)
+    write_json(f, {"version": own_version(), "bin": me, "at": now(), "ts": time.time()})
+
+
+READ_ONLY_CMDS = {"where", "workflow", "status", "stall", "watch", "wait", "usage", "stop", "disk", "coverage",
+                  "parallel", "env", "qa-check", "spec", "version"}
+READ_ONLY_ACTIONS = {"list", "json", "validate", "render", "context", "status", "check"}
+
+
+def build_running(p: Project) -> dict | None:
+    """The build that runs now ({"version", "bin"}): its marker, while one of its agents works or it wrote the
+    marker in the last 2 minutes (a step between two agents). A stopped or finished build leaves no agent."""
+    f = p.run / BUILD_MARK
+    mark = load_json(f, {}) if f.exists() else {}
+    if not mark.get("bin"):
+        return None
+    if time.time() - float(mark.get("ts") or 0) < 120 or workflow_agents(p):
+        return mark
+    return None
+
+
+def delegate_to_build(p: Project, a) -> None:
+    """A command that changes the project's data (the plan, the questions, the queue, a task), run by hand with
+    another version than the running build's, runs with the build's CLI instead: the build must never meet data
+    in a format it does not know (in AGC-Documents-Signing a 1.10.16 build would have stopped on a "dropped"
+    status written by 1.10.17). The new version takes over when the build moves to it at a task boundary."""
+    if os.environ.get("SATORY_RELAY") == "1" or os.environ.get("SATORY_DELEGATED") == "1":
+        return
+    if a.cmd in READ_ONLY_CMDS or getattr(a, "action", None) in READ_ONLY_ACTIONS:
+        return
+    b = build_running(p)
+    if not b or b.get("version") == own_version():
+        return
+    if not Path(b["bin"]).exists():
+        raise SatoryError(f"a build of satory {b.get('version')} runs and its CLI {b['bin']} is gone: stop it "
+                          f"(satory stop) and start it again before changing the project with {own_version()}")
+    print(f"satory {own_version()}: a build of {b.get('version')} runs - this command runs with its CLI "
+          f"({b['bin']}); the build moves to {own_version()} at its next task boundary", file=sys.stderr)
+    sys.stdout.flush()
+    os.execve(sys.executable, [sys.executable, b["bin"], *sys.argv[1:]], {**os.environ, "SATORY_DELEGATED": "1"})
+
+
+def cmd_version(p: Project, a) -> None:
+    """satory version [--boundary]: this CLI's version and the one Claude Code has installed. The build asks at
+    each boundary between two tasks (--boundary) and stops when a newer one is installed, to go on with it."""
+    inst = installed_plugin() or {}
+    own = own_version()
+    newer = bool(inst.get("version")) and own != "?" and vkey(inst["version"]) > vkey(own)
+    if newer and a.boundary:
+        progress(p, f"⬆ satory {inst['version']} is installed (this build runs {own}): the build stops at this "
+                    "boundary between two tasks - /satory-devteam:build goes on with the new version")
+        (p.run / BUILD_MARK).unlink(missing_ok=True)
+    emit({"ok": True, "own": own, "installed": inst.get("version"), "installed_path": inst.get("path"),
+          "newer": newer})
 
 
 def pid_alive(pid: int) -> bool:
@@ -3285,16 +3377,23 @@ def cmd_milestone_e2e(p: Project, a) -> None:
                     "no failed test, nothing to fix (milestone_e2e_timeout_minutes in .satory/project.json)")
         return emit({"ok": False, "milestone": a.milestone, "failed_tests": [], "log": g.get("log"), "timeout": True,
                      "timeout_minutes": limit})
+    superseded = []
     if g.get("ok") or failed:  # a run that named no failure and did not pass (a broken command) is not kept
         p.state = load_json(p.state_path, p.state)  # other steps may have written the state during the long run
         p.state.setdefault("milestone_e2e", {})[a.milestone] = {
             "sha": head, "at": now(), "ok": bool(g.get("ok")), "failed_tests": failed,
             "log": g.get("log"), "flaky": g.get("flaky", [])}
         p.save_state()
+        try:
+            superseded = widths_superseded(p, a.milestone)
+        except (SatoryError, OSError) as e:
+            progress(p, f"⚠ {a.milestone}: the regression tasks of earlier runs at every width were not dropped ({e})")
+        if superseded:
+            progress(p, f"🗑 {', '.join(superseded)}: superseded by the whole e2e suite at every width after {a.milestone}")
     progress(p, f"{'✓' if g['ok'] else '✗'} {a.milestone}: whole e2e suite at every width"
                 + ("" if g["ok"] else f" - {len(failed) or 'some'} test(s) fail, a task fixes them"))
     emit({"ok": g["ok"], "milestone": a.milestone, "failed_tests": failed, "log": g.get("log"),
-          "flaky": g.get("flaky", []), "gates": {"e2e": g}})
+          "flaky": g.get("flaky", []), "gates": {"e2e": g}, "superseded": superseded})
 
 
 def cmd_parallel(p: Project, a) -> None:
@@ -3656,6 +3755,8 @@ def plan_patch(p: Project, plan: dict, reg: dict, data: dict) -> list[dict]:
                 "description": str(item.get("description", "")).strip(),
                 "acceptance": [str(x) for x in item.get("acceptance") or []],
                 "questions": [str(x) for x in item.get("questions") or []], "status": "todo"}
+        if item.get("kind") == "widths":  # the regression task of a whole e2e run at every width
+            task["kind"] = "widths"
         # before the named task to do; else a task for a later milestone goes after the tasks of its milestone
         # and the ones before it, any other ahead of everything still to do (after the tasks added so far)
         before = item.get("insert_before")
@@ -4017,7 +4118,10 @@ def cmd_plan(p: Project, a) -> None:
         errors = validate_plan(plan)
         reg = questions_load(p)
         by_id = {q["id"]: q for q in reg["items"]}
-        dropped = {t["id"] for t in plan["tasks"] if t.get("status") == "dropped"}
+        live = {t["id"] for t in live_tasks(plan)}
+        dropped = {t["id"] for t in plan["tasks"] if t["id"] not in live}
+        unknown = [f"{t['id']}: status {t.get('status')!r} is unknown to satory {own_version()} - skipped"
+                   for t in plan["tasks"] if t.get("status", "todo") not in STATUSES]
         # the milestones whose reviews (data rules, UX) are done: their done tasks need no title in --brief
         reviewed = set(reg["milestones_reviewed"]) & set(reg["ux_reviewed"] if p.config.get("ux_review", True) is not False
                                                           and ui_review(p) else reg["milestones_reviewed"])
@@ -4049,7 +4153,7 @@ def cmd_plan(p: Project, a) -> None:
               # a dropped task is not part of the work: the build never sees it, nor waits for it
               "tasks": [plan_task_json(p, t, by_id, getattr(a, "brief", False), reviewed, dropped)
                         for t in live_tasks(plan)],
-              "dropped": sorted(dropped)})
+              "dropped": sorted(dropped), "warnings": unknown})
 
 
 def cmd_task_start(p: Project, a) -> None:
@@ -5905,6 +6009,45 @@ def cmd_task_unblock(p: Project, a) -> None:
     emit({"ok": True, "task": tid})
 
 
+def drop_task(p: Project, t: dict, reason: str, by: str) -> str | None:
+    """Mark a task dropped in the plan in memory (the caller saves and commits); returns its kept branch."""
+    t["status"], t["dropped_reason"], t["dropped_at"] = "dropped", reason, now()
+    t.pop("blocked_reason", None)
+    t.pop("unblocked", None)
+    branch = None
+    if t["id"] in p.state["tasks"]:
+        branch = p.state["tasks"].pop(t["id"]).get("branch")
+        p.save_state()
+    journal_pending(p, t["id"], by, None, "dropped", reason)
+    return branch
+
+
+WIDTHS_TITLE = re.compile(r"(Регресии на всички ширини след|Regressions at every width after) M\w+")
+
+
+def widths_superseded(p: Project, milestone: str) -> list[str]:
+    """A whole e2e run at every width ran every test again: the regression tasks of earlier runs not started yet
+    (to do or blocked) are dropped - a test that still fails is in the task of this run. In AGC-Documents-Signing
+    the empty task of the M7 run stayed blocked beside the task of the M8 run."""
+    if p.current_branch() != p.main or p.dirty():
+        return []
+    plan = p.plan()
+    old = [t for t in live_tasks(plan) if (t.get("kind") == "widths" or WIDTHS_TITLE.fullmatch(t.get("title", "")))
+           and merged_status(p, t) in ("todo", "blocked") and t["id"] not in p.state["tasks"]]
+    if not old:
+        return []
+    for t in old:
+        drop_task(p, t, f"Superseded: the whole e2e suite at every width after {milestone} ran every test again on "
+                        f"{now('%Y-%m-%d')}; a test that still fails is in the task of that run.", "orchestrator")
+    p.save_plan(plan)
+    journal_flush(p)
+    render_plan(p, plan)
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", f"chore(plan): {', '.join(t['id'] for t in old)} superseded by the e2e run at every "
+                                f"width after {milestone}\n\n{TRAILER}")
+    return [t["id"] for t in old]
+
+
 def cmd_task_drop(p: Project, a) -> None:
     """The user decided a task to do or a blocked task is no longer needed (another task covers it, the need
     went away): it stays in the plan only for the record. The build no longer sees it, no task waits for it, and
@@ -5924,17 +6067,10 @@ def cmd_task_drop(p: Project, a) -> None:
                if tid in x.get("depends_on", []) and x["id"] != tid and x.get("status") != "done"]
     if waiting:
         raise SatoryError(f"{', '.join(waiting)} depend(s) on {tid}: change their dependencies first")
-    t["status"], t["dropped_reason"], t["dropped_at"] = "dropped", reason, now()
-    t.pop("blocked_reason", None)
-    t.pop("unblocked", None)
-    branch = None
-    if tid in p.state["tasks"]:
-        branch = p.state["tasks"].pop(tid).get("branch")
-        p.save_state()
+    branch = drop_task(p, t, reason, "user")
     p.save_plan(plan)
     reg = questions_load(p)
     linked = [q["id"] for q in reg["items"] if q.get("task") == tid and q.get("status") == "planned"]
-    journal_pending(p, tid, "user", None, "dropped", reason)
     journal_flush(p)
     render_plan(p, plan)
     p.git("add", "-A")
@@ -6015,7 +6151,7 @@ def cmd_status(p: Project, a) -> None:
     plan = p.plan()
     counts = {s: 0 for s in STATUSES}
     for t in plan["tasks"]:
-        counts[merged_status(p, t)] += 1
+        counts[merged_status(p, t)] = counts.get(merged_status(p, t), 0) + 1
     emit({"ok": True, "name": p.config.get("name"), "branch": p.current_branch(), "counts": counts,
           "blocked": [{"id": t["id"], "title": t["title"], "reason": t.get("blocked_reason")}
                       for t in plan["tasks"] if t.get("status") == "blocked"],
@@ -6370,6 +6506,7 @@ def cmd_usage(p: Project, a) -> None:
             req = p.run / STOP_REQUEST
             if req.exists():
                 req.unlink(missing_ok=True)
+                (p.run / BUILD_MARK).unlink(missing_ok=True)  # the build ends: commands by hand need not go to its CLI
                 progress(p, "⏹ the build stops here, as the user asked; /satory-devteam:build goes on from the next step")
                 return emit({"ok": True, "decision": "stop"})
             dec = load_json(p.run / USAGE_DECISION, {}) if (p.run / USAGE_DECISION).exists() else {}
@@ -6627,6 +6764,8 @@ def main() -> None:
     sub.add_parser("workflow")
     sub.add_parser("status")
     sub.add_parser("statusline", help="one plain line for the Claude Code status line (session JSON on stdin)")
+    s = sub.add_parser("version")
+    s.add_argument("--boundary", action="store_true")
     s = sub.add_parser("plan")
     s.add_argument("action", choices=["json", "validate", "render", "add"])
     s.add_argument("--note-stdin", action="store_true")
@@ -6758,13 +6897,19 @@ def main() -> None:
             return cmd_statusline(a)
         p = Project.find(a.project)
         write_shim(p)
+        if os.environ.get("SATORY_RELAY") == "1":
+            try:
+                build_mark(p)
+            except OSError:
+                pass
+        delegate_to_build(p, a)
         if a.cmd in ("step", "plan") or (a.cmd == "task" and getattr(a, "action", "") == "start"):
             global EMIT_EXTRA
             EMIT_EXTRA = lambda: usage_pause(p)
         handlers = {"where": cmd_where, "workflow": cmd_workflow, "status": cmd_status, "plan": cmd_plan, "step": cmd_step,
                     "deploy": cmd_deploy, "release": cmd_release, "wait": cmd_wait, "milestone-e2e": cmd_milestone_e2e, "stall": cmd_stall, "disk": cmd_disk, "qa-check": cmd_qa_check, "parallel": cmd_parallel, "env": cmd_env, "watch": cmd_watch, "usage": cmd_usage, "stop": cmd_stop, "question": cmd_question,
                     "queue": cmd_queue, "polish": cmd_polish, "design": cmd_design, "spec": cmd_spec,
-                    "finding": cmd_finding, "coverage": cmd_coverage, "ux": cmd_ux}
+                    "finding": cmd_finding, "coverage": cmd_coverage, "ux": cmd_ux, "version": cmd_version}
         if a.cmd == "task":
             return {"start": cmd_task_start, "finish": cmd_task_finish, "block": cmd_task_block,
                     "unblock": cmd_task_unblock, "drop": cmd_task_drop,

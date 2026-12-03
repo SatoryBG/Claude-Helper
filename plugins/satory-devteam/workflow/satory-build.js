@@ -1104,7 +1104,7 @@ async function widthsTask(m, res, plan) {
   if (res.reused && plan.tasks.some(t => titles.includes(t.title))) return
   const ok = bg ? 'Всички e2e тестове минават на всички ширини' : 'The whole e2e suite passes at every width'
   const task = {
-    ref: `widths-${m}`, milestone: next ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [], questions: [],
+    ref: `widths-${m}`, kind: 'widths', milestone: next ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [], questions: [],
     title: bg ? `Регресии на всички ширини след ${m}` : `Regressions at every width after ${m}`,
     description: (bg
       ? `Пускането на всички e2e тестове на всички ширини в края на ${m} намери тестове, които падат (задачите ги пускат на по-малко ширини). Поправете кода; тест, който тази промяна прави грешен, се оспорва. Лог: ${res.log}`
@@ -1976,9 +1976,20 @@ await uxNow()
 
 const results = []
 const attempted = new Map()
-let stopped = null, waiting = null, stoppedUsage = null
+let stopped = null, waiting = null, stoppedUsage = null, upgrade = null
 while (results.length < MAX_TASKS) {
   if (API_STOP) { stopped = API_STOP; break }  // an API stop during the steps between tasks
+  // a newer satory installed while the build runs: it stops here, between two tasks, and goes on with the new
+  // version when it is started again - never a build of one version beside data written by another
+  try {
+    const v = await sh('version --boundary', { phase: 'Planning', label: 'plugin version' })
+    if (v && v.newer) {
+      upgrade = { own: v.own, installed: v.installed }
+      stoppedUsage = `satory ${v.installed} is installed (this build runs ${v.own}): start /satory-devteam:build again to go on with it`
+      log(`⬆ Stopping: ${stoppedUsage}`)
+      break
+    }
+  } catch (e) { /* an older CLI without the command: the build goes on */ }
   let critical
   try {
     critical = await criticalOpen(plan)
@@ -2055,6 +2066,7 @@ return {
   blocked: results.filter(r => r.status === 'blocked'),
   stopped_on_error: stopped,
   stopped_on_usage: stoppedUsage,
+  upgrade,
   waiting_for_answers: waiting,
   questions,
   remaining: left.map(t => ({ id: t.id, title: t.title, status: t.status, waits_for: t.depends_on.filter(d => plan.tasks.find(x => x.id === d).status !== 'done') })),

@@ -546,6 +546,15 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.18** - one version at a time. A build moves to a newer satory by itself: at each boundary between two tasks
+  it asks `satory version --boundary` and, when Claude Code has a newer one installed, stops there (`upgrade` in its
+  result) for the orchestrator to start it again with the new version. Until then, a command run by hand that
+  changes the project's data (the plan, the questions, the queue, a task) runs with the build's own CLI (its steps
+  record it in `.satory/run/build.json`): the build never meets data in a format it does not know. In
+  AGC-Documents-Signing a 1.10.16 build would have stopped on a `dropped` status written by 1.10.17. A status the
+  version does not know is now skipped with a warning in `plan json` instead of failing the plan. And a whole e2e
+  run at every width drops the regression tasks of earlier runs not started yet (to do or blocked): it ran every
+  test again, so a test that still fails is in its own task - the empty task of the M7 run stayed beside the M8 one.
 - **1.10.17** - a task that is no longer needed can be dropped: `satory task drop T-NNN --note-stdin` with the reason
   (a task to do or a blocked one, on a clean main, none of the tasks still to do depending on it). It stays in
   `.satory/plan.json` and `docs/PLAN.md` for the record ("🗑 dropped" with the reason and the date); `plan json`
