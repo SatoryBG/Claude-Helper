@@ -33,12 +33,12 @@ CMD_TIMEOUT = 90 * 60  # default; project.json command_timeout_minutes overrides
 HEALTH_TIMEOUT = 120
 PROTECTED = [".satory/**", "docs/JOURNAL.md"]
 DOCS_ALLOWED = ["docs/**", "**/*.md"]
-STATUSES = ("todo", "in_progress", "blocked", "done")
+STATUSES = ("todo", "in_progress", "blocked", "done", "dropped")  # dropped: no longer needed (task drop)
 OWNERS = ("dev", "devops")
 MIN_PYTHON = (3, 10)
 VERDICT_MARK = {"pass": "✓", "approve": "✓", "ok": "✓", "done": "✓",
                 "fail": "✗", "changes_requested": "✗", "gate-fail": "✗",
-                "blocked": "⛔", "unblocked": "↻", "release": "🚀"}
+                "blocked": "⛔", "unblocked": "↻", "release": "🚀", "dropped": "🗑"}
 SATORY_HOME = Path(__file__).resolve().parent.parent
 
 
@@ -598,7 +598,7 @@ def speed_task(p: Project, tid: str, rnd: int, cmd: str, secs: float, e: dict, s
         why, target = f"it took more than {fixed} minutes", float(fixed) * 60
     if not why:
         return
-    left = sum(1 for t in p.plan().get("tasks", []) if t.get("status") in ("todo", "in_progress"))
+    left = sum(1 for t in live_tasks(p.plan()) if t.get("status") in ("todo", "in_progress"))
     saving = max(0.0, secs - target) * SPEED_RUNS_PER_TASK * left
     cost = float(p.config.get("test_speed_task_hours") or SPEED_TASK_HOURS) * 3600
     if not fixed and saving < cost:
@@ -1922,7 +1922,7 @@ def stage_count(reg: dict, stage: str, verdict: str) -> None:
 
 def stages_record(p: Project, tid: str, stage: str, rnd: int | None, verdict: str) -> None:
     """One stage of a task round has ended (Dev, the review, QA, UI, Security, e2e, Docs): it is counted."""
-    if not re.fullmatch(r"T-\d+", tid or "") or verdict in ("blocked", "unblocked"):
+    if not re.fullmatch(r"T-\d+", tid or "") or verdict in ("blocked", "unblocked", "dropped"):
         return
     try:
         reg = stages_load(p)
@@ -1951,7 +1951,7 @@ def journal_pending(p: Project, tid: str, stage: str, rnd: int | None, verdict: 
     with open(p.pending, "a", encoding="utf-8") as f:
         f.write(entry)
     if stage != "docs":  # the finish reports the task as a whole
-        detail = first_line(note) if verdict in ("blocked", "unblocked", "release") or tid == "plan" else ""
+        detail = first_line(note) if verdict in ("blocked", "unblocked", "release", "dropped") or tid == "plan" else ""
         progress(p, f"{mark} {tid}{f' r{rnd}' if rnd else ''} {stage}: {verdict}{f' - {detail}' if detail else ''}")
 
 
@@ -2078,8 +2078,14 @@ def merged_status(p: Project, t: dict) -> str:
     return status
 
 
+def live_tasks(plan: dict) -> list[dict]:
+    """The tasks of the plan without the dropped ones (`task drop`: no longer needed, kept only for the record)."""
+    return [t for t in plan.get("tasks", []) if t.get("status") != "dropped"]
+
+
 def done_count(p: Project, plan: dict) -> str:
-    return f"{sum(t.get('status') == 'done' for t in plan['tasks'])}/{len(plan['tasks'])} tasks done"
+    tasks = live_tasks(plan)
+    return f"{sum(t.get('status') == 'done' for t in tasks)}/{len(tasks)} tasks done"
 
 
 def validate_plan(plan: dict) -> list[str]:
@@ -2126,7 +2132,8 @@ def validate_plan(plan: dict) -> list[str]:
     return errors
 
 
-STATUS_LABEL = {"todo": "to do", "in_progress": "in progress", "blocked": "⛔ blocked", "done": "✓ done"}
+STATUS_LABEL = {"todo": "to do", "in_progress": "in progress", "blocked": "⛔ blocked", "done": "✓ done",
+                "dropped": "🗑 dropped"}
 
 
 def task_source(t: dict, by_id: dict) -> str:
@@ -2180,6 +2187,8 @@ def render_plan(p: Project, plan: dict) -> None:
         lines += [f"- {ac}" for ac in t["acceptance"]]
         if t.get("blocked_reason"):
             lines += ["", f"**Blocked:** {t['blocked_reason']}"]
+        if t.get("dropped_reason"):
+            lines += ["", f"**Dropped ({t.get('dropped_at', '')[:10]}):** {t['dropped_reason']}"]
         lines.append("")
     (p.root / "docs").mkdir(exist_ok=True)
     (p.root / "docs" / "PLAN.md").write_text("\n".join(lines), encoding="utf-8")
@@ -3970,7 +3979,8 @@ def cmd_queue(p: Project, a) -> None:
         return emit({"ok": not errors, "applied": applied, "errors": errors, "waiting": len(files) - len(applied)})
 
 
-def plan_task_json(p: Project, t: dict, by_id: dict, brief: bool, reviewed: set | None = None) -> dict:
+def plan_task_json(p: Project, t: dict, by_id: dict, brief: bool, reviewed: set | None = None,
+                   dropped: set | None = None) -> dict:
     """A task in `plan json`. --brief (the build workflow, whose runner relays the whole output: 37 KB at 124
     tasks, 4.6 million output tokens over a project): no task's source, and a done task of a milestone whose
     reviews are all done (`reviewed`) only as id, milestone, ui and status - the reviews of a milestone list
@@ -3980,7 +3990,8 @@ def plan_task_json(p: Project, t: dict, by_id: dict, brief: bool, reviewed: set 
         return {"id": t["id"], "milestone": t.get("milestone"), "ui": t.get("ui"), "status": status,
                 "depends_on": []}
     out = {"id": t["id"], "title": t["title"], "owner": t["owner"], "milestone": t.get("milestone"),
-           "depends_on": t.get("depends_on", []), "ui": t.get("ui"), "status": status}
+           "depends_on": [d for d in t.get("depends_on", []) if d not in (dropped or set())], "ui": t.get("ui"),
+           "status": status}
     if t.get("unblocked"):  # the build takes a task unblocked after it tried it again in the same run
         out["unblocked"] = t["unblocked"]
     if not brief:
@@ -4006,6 +4017,7 @@ def cmd_plan(p: Project, a) -> None:
         errors = validate_plan(plan)
         reg = questions_load(p)
         by_id = {q["id"]: q for q in reg["items"]}
+        dropped = {t["id"] for t in plan["tasks"] if t.get("status") == "dropped"}
         # the milestones whose reviews (data rules, UX) are done: their done tasks need no title in --brief
         reviewed = set(reg["milestones_reviewed"]) & set(reg["ux_reviewed"] if p.config.get("ux_review", True) is not False
                                                           and ui_review(p) else reg["milestones_reviewed"])
@@ -4034,7 +4046,10 @@ def cmd_plan(p: Project, a) -> None:
               "critical_questions_gate": p.config.get("critical_questions_gate", True) is not False,
               "qa_adapt_earlier": p.config.get("qa_adapt_earlier", True) is not False,
               "milestones": plan.get("milestones", []),
-              "tasks": [plan_task_json(p, t, by_id, getattr(a, "brief", False), reviewed) for t in plan["tasks"]]})
+              # a dropped task is not part of the work: the build never sees it, nor waits for it
+              "tasks": [plan_task_json(p, t, by_id, getattr(a, "brief", False), reviewed, dropped)
+                        for t in live_tasks(plan)],
+              "dropped": sorted(dropped)})
 
 
 def cmd_task_start(p: Project, a) -> None:
@@ -4468,7 +4483,7 @@ def cmd_spec(p: Project, a) -> None:
     model = spec_model(p, lines)
     plan = p.plan()
     covered: set[str] = set()
-    for t in plan["tasks"]:
+    for t in live_tasks(plan):
         covered.update(task_req_ids(t, model))
     by_id: dict[str, dict] = {}
     for it in model["items"]:
@@ -4722,7 +4737,7 @@ def compute_coverage(p: Project, model: dict, names: list[str] | None = None) ->
     explicit: dict[str, list[str]] = {}
     via_parent: dict[str, list[str]] = {}
     claims: dict[str, list[str]] = {}
-    for t in plan["tasks"]:
+    for t in live_tasks(plan):
         # "AC-003.*" means the criteria at planning time, so it counts at the requirement level, not as naming
         # each criterion (a later SPEC version may add criteria a done task never built)
         ids = {canon(x) for x in task_req_ids(t, model, wildcards=False)}
@@ -4939,7 +4954,7 @@ def cmd_ux(p: Project, a) -> None:
         return emit({"ok": True, "found": len(items), "added": added})
     if a.action == "link":  # the open problems that tasks still to do name by id become planned in them
         plan = p.plan()
-        linked = ux_link_tasks(p, [t for t in plan["tasks"] if merged_status(p, t) != "done"])
+        linked = ux_link_tasks(p, [t for t in live_tasks(plan) if merged_status(p, t) != "done"])
         return emit({"ok": True, "linked": linked})
     if a.action == "dismiss":
         x = next((x for x in reg["items"] if x["id"] == a.target), None)
@@ -5890,6 +5905,45 @@ def cmd_task_unblock(p: Project, a) -> None:
     emit({"ok": True, "task": tid})
 
 
+def cmd_task_drop(p: Project, a) -> None:
+    """The user decided a task to do or a blocked task is no longer needed (another task covers it, the need
+    went away): it stays in the plan only for the record. The build no longer sees it, no task waits for it, and
+    the counts leave it out. Its branch, if any, is kept."""
+    tid = a.task
+    reason = read_note(a).strip()
+    if not reason:
+        raise SatoryError("task drop needs the reason on stdin (--note-stdin): why the task is no longer needed")
+    if p.current_branch() != p.main or p.dirty():
+        raise SatoryError(f"run drop on a clean {p.main}")
+    plan = p.plan()
+    t = p.task(plan, tid)
+    status = merged_status(p, t)
+    if status not in ("todo", "blocked"):
+        raise SatoryError(f"{tid} is {status}; only a task to do or a blocked task can be dropped")
+    waiting = [x["id"] for x in live_tasks(plan)
+               if tid in x.get("depends_on", []) and x["id"] != tid and x.get("status") != "done"]
+    if waiting:
+        raise SatoryError(f"{', '.join(waiting)} depend(s) on {tid}: change their dependencies first")
+    t["status"], t["dropped_reason"], t["dropped_at"] = "dropped", reason, now()
+    t.pop("blocked_reason", None)
+    t.pop("unblocked", None)
+    branch = None
+    if tid in p.state["tasks"]:
+        branch = p.state["tasks"].pop(tid).get("branch")
+        p.save_state()
+    p.save_plan(plan)
+    reg = questions_load(p)
+    linked = [q["id"] for q in reg["items"] if q.get("task") == tid and q.get("status") == "planned"]
+    journal_pending(p, tid, "user", None, "dropped", reason)
+    journal_flush(p)
+    render_plan(p, plan)
+    p.git("add", "-A")
+    p.git("commit", "-q", "-m", f"chore(plan): {tid} is dropped\n\n{TRAILER}")
+    emit({"ok": True, "task": tid, "branch_kept": branch if branch and p.branch_exists(branch) else None,
+          # questions planned into it: answered again or dismissed by hand, else they read as planned forever
+          "planned_questions": linked})
+
+
 def cmd_deploy(p: Project, a) -> None:
     if a.env == "test" or (a.env == "staging" and not a.force and test_copy_cfg(p) and staging_is_main_only(p)):
         # staging is the user's environment and runs main: the work of a task (an agent checking its changes on
@@ -6365,7 +6419,7 @@ def cmd_statusline(a) -> None:
         start = a.project or (data.get("workspace") or {}).get("current_dir") or data.get("cwd")
         p = Project.find(start)
         plan = p.plan()
-        tasks = plan["tasks"]
+        tasks = live_tasks(plan)
         parts = [f"satory {sum(t.get('status') == 'done' for t in tasks)}/{len(tasks)}"]
         # a blocked or finished task keeps its state (its branch, its rounds) but does not run
         status = {t["id"]: t.get("status") for t in tasks}
@@ -6581,7 +6635,7 @@ def main() -> None:
                    help="json: a done task only as id, milestone, ui and status, no source (what the build workflow reads)")
 
     s = sub.add_parser("task")
-    s.add_argument("action", choices=["start", "finish", "block", "unblock", "context"])
+    s.add_argument("action", choices=["start", "finish", "block", "unblock", "drop", "context"])
     s.add_argument("task")
     s.add_argument("--note-stdin", action="store_true")
 
@@ -6713,7 +6767,8 @@ def main() -> None:
                     "finding": cmd_finding, "coverage": cmd_coverage, "ux": cmd_ux}
         if a.cmd == "task":
             return {"start": cmd_task_start, "finish": cmd_task_finish, "block": cmd_task_block,
-                    "unblock": cmd_task_unblock, "context": cmd_task_context}[a.action](p, a)
+                    "unblock": cmd_task_unblock, "drop": cmd_task_drop,
+                    "context": cmd_task_context}[a.action](p, a)
         return handlers[a.cmd](p, a)
     except SatoryError as e:
         emit({"ok": False, "error": str(e)})

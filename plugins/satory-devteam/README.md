@@ -546,6 +546,11 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **1.10.17** - a task that is no longer needed can be dropped: `satory task drop T-NNN --note-stdin` with the reason
+  (a task to do or a blocked one, on a clean main, none of the tasks still to do depending on it). It stays in
+  `.satory/plan.json` and `docs/PLAN.md` for the record ("🗑 dropped" with the reason and the date); `plan json`
+  leaves it out, so the build never takes it or waits for it, and the counts (`x/y tasks done`, the status line,
+  the coverage, `spec check`) leave it out too. Before, a superseded task could only stay blocked for ever.
 - **1.10.16** - a task unblocked while the build runs is taken again in the same run (`task unblock` marks it, the
   build compares the mark with the one it took the task with); before, it waited for the next run. And satory
   deletes the whole test files the user let go (`question allow-removal` with an exact path) itself, before Dev's

@@ -66,6 +66,11 @@ Talk to the user in the language they write in.
      (c) it stays blocked. If the last stage was `ui`, also offer (d) adjusting `docs/UI.md` when the
      findings show that the guide itself is unclear or too strict.
    - **Technical error**: show the log and propose a fix.
+   - **No longer needed** (another task or a later run covers it, the need went away): offer to drop it. Only
+     with the user's yes: `$SATORY task drop T-00X --note-stdin` with the reason, on a clean main (between two
+     tasks). It stays in the plan for the record ("dropped" in `docs/PLAN.md`), the build no longer sees it and
+     no count includes it. A task that others depend on is refused: change their dependencies first; the
+     `planned_questions` it returns are answered again or dismissed with the user.
 4. Unblocking, with the answer or the guidance as text:
    ```bash
    $SATORY task unblock T-00X --note-stdin <<'SATORY_EOF'
