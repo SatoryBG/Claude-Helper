@@ -1074,7 +1074,7 @@ async function healthTask(m, tasks, plan) {
   const polish = tasks.length <= SMALL_MILESTONE && plan.polish_task !== false ? await polishItems(m) : { items: [], subtasks: [] }
   const task = {
     ref: `refactor-${m}`, title: polish.items.length ? `${out.title}; ${polish.items.length} small improvements from the reviews` : out.title,
-    milestone: next ? next.milestone : m, owner: 'dev', ui: items.some(x => x.ui), depends_on: [], requirements: [],
+    milestone: next && !plan.milestone_branches ? next.milestone : m, owner: 'dev', ui: items.some(x => x.ui), depends_on: [], requirements: [],
     description: `${out.summary}\n\nA refactoring from the code health review of ${m}: the behaviour of the app must stay exactly the same.`,
     acceptance: polish.items.length ? [keep, POLISH_KEEP] : [keep], questions: [],
     subtasks: [...items.map(x => ({ title: `${x.title} (${x.kind}, ${x.impact})`, description: `${x.description}\n\nFiles: ${x.files.join(', ') || '-'}`, acceptance: [keep], questions: [] })),
@@ -1104,7 +1104,7 @@ async function widthsTask(m, res, plan) {
   if (res.reused && plan.tasks.some(t => titles.includes(t.title))) return
   const ok = bg ? 'Всички e2e тестове минават на всички ширини' : 'The whole e2e suite passes at every width'
   const task = {
-    ref: `widths-${m}`, kind: 'widths', milestone: next ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [], questions: [],
+    ref: `widths-${m}`, kind: 'widths', milestone: next && !plan.milestone_branches ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [], questions: [],
     title: bg ? `Регресии на всички ширини след ${m}` : `Regressions at every width after ${m}`,
     description: (bg
       ? `Пускането на всички e2e тестове на всички ширини в края на ${m} намери тестове, които падат (задачите ги пускат на по-малко ширини). Поправете кода; тест, който тази промяна прави грешен, се оспорва. Лог: ${res.log}`
@@ -1172,7 +1172,7 @@ ${JSON.stringify(draft, null, 1)}`,
   const keep = 'Behaviour unchanged: what is calculated, validated and saved stays as the SPEC says; tests that assert the old presentation are adapted by QA'
   const task = {
     ref: `ux-${m}`, title: out.title,
-    milestone: next ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [],
+    milestone: next && !plan.milestone_branches ? next.milestone : m, owner: 'dev', ui: true, depends_on: [], requirements: [],
     description: `${out.summary}\n\nUX improvements from the review of the whole app after ${m}. Update the page descriptions in docs/UI.md to the new design.`,
     acceptance: [keep], questions: [],
     subtasks: items.map(x => ({ title: `${x.title} (${x.kind}, ${x.impact})`, description: `${x.description}\n\nPages: ${x.pages.join(', ') || '-'}`, acceptance: [keep], questions: [] })),
@@ -1198,7 +1198,7 @@ async function polishTask(m, plan) {
   const keep = POLISH_KEEP
   const task = {
     ref: `polish-${m}`, title: `Polish after ${m}: ${items.length} small improvements from the reviews`,
-    milestone: next ? next.milestone : m, owner: 'dev', ui: items.some(x => x.source.startsWith('ui')), depends_on: [], requirements: [],
+    milestone: next && !plan.milestone_branches ? next.milestone : m, owner: 'dev', ui: items.some(x => x.source.startsWith('ui')), depends_on: [], requirements: [],
     description: `The small improvements the Reviewer, the UI reviewer and Security noted during ${m} without sending the tasks back (minor/nit findings, hardening suggestions). Do each, or skip it with a reason when it no longer applies.`,
     acceptance: [keep], questions: [],
     subtasks,
@@ -1285,6 +1285,11 @@ async function reviewMilestones(plan) {
     }
     await sh(`question reviewed ${m}`, { phase: 'Milestone review', label: `reviewed ${m}` })
     reg.milestones_reviewed.push(m)
+    if (plan.milestone_branches) {
+      // milestone branches: a reviewed milestone with nothing left to do goes to the acceptance environment
+      try { await sh('acceptance sync', { phase: 'Milestone review', label: `acceptance ${m}`, long: true }) }
+      catch (e) { log(`⚠ The acceptance environment was not updated after ${m} (${e.message}).`) }
+    }
     log(`🔎 ${m} reviewed: ${n} new item(s) - ${audit.summary.split('\n')[0]}`)
   }
   return plan
@@ -1297,7 +1302,11 @@ Answered questions to plan (every one goes into a task or into \`resolved\`; the
 in docs/QUESTIONS.md):
 ${answered.map(x => `- ${x.id} [${x.kind}, ${x.severity}] ${x.title}\n  Answer: ${x.answer || '(accepted)'}${x.refs && x.refs.length ? `\n  Refs: ${x.refs.join(', ')}` : ''}${x.allow_removal && x.allow_removal.length ? `\n  Tests the user lets go with the code (allow_removal - name them in the task description; Dev and QA may delete only these): ${x.allow_removal.join(', ')}` : ''}`).join('\n')}
 
-Milestones: ${(plan.milestones || []).map(m => m.id).join(', ') || '(none)'}
+Milestones: ${(plan.milestones || []).map(m => m.id).join(', ') || '(none)'}${plan.milestone_branches ? `
+Milestone branches: every milestone is released on its own after the users test it in the acceptance
+environment. A fix for a finished milestone that is not released yet (a defect from its acceptance test, an
+answer about what it built) belongs to that milestone: give it that milestone and insert it before the first
+task still to do, so it runs first, on that milestone's branch, and is carried into the later ones.` : ''}
 Tasks not done yet (in plan order):
 ${todo.length ? bullets(todo.map(t => `${t.id} [${t.milestone || '-'}, ${t.status}] ${t.title}`)) : '- (none)'}`
 }

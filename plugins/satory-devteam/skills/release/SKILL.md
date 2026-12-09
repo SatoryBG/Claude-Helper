@@ -9,6 +9,42 @@ disable-model-invocation: true
 
 CLI: `SATORY="python3 ${CLAUDE_PLUGIN_ROOT}/bin/satory"`. You work in the project directory.
 
+First `$SATORY plan json --brief`: when `milestone_branches` is true (the project's CI publishes production
+from main), follow **Milestone branches** below and skip sections 1-5. Otherwise go on with section 1.
+
+## Milestone branches
+Every milestone has its own branch (`milestone/<id>`); the users test a finished milestone in the acceptance
+environment, and a release merges that branch into main, whose CI publishes it. Nothing is deployed here and
+a running build does not have to stop: the release works in temporary worktrees.
+
+1. `$SATORY acceptance`: the open milestones (`milestones`, the oldest first, with `complete`), the released ones
+   and the acceptance environment (`acceptance`: url, milestone, commit). Only the oldest open milestone can go,
+   and only when it is complete. If the acceptance environment does not run its branch's head, say so: run
+   `$SATORY acceptance sync` and let the users look again first (or the user accepts it untested, below).
+2. Show what goes in: `git log <latest tag>..milestone/<id> --oneline` (or since the main branch), the
+   `## [Unreleased]` section of `CHANGELOG.md` on that branch (`git show milestone/<id>:CHANGELOG.md`), the
+   acceptance URL, the coverage (`$SATORY coverage`) and the open questions as in section 2 below (critical
+   ones of this milestone: recommend answering them first).
+3. Version as in section 3 below (the first release of a new product line may be `1.0.0`; ask when unsure).
+4. Approval (mandatory) with AskUserQuestion, asked every time, even when the user chose before:
+   - "Release vX.Y.Z - merge directly into main" (first: the default) - merged here with `--no-ff`, tagged
+     and pushed; CI publishes it;
+   - "Release vX.Y.Z - through a pull request" - a pull request to main that waits for the CI checks (up to
+     3 hours) and is merged only when they pass;
+   - "Not now".
+   Release nothing without an explicit yes; it applies to this version only. If the acceptance environment runs
+   another commit, add that to the question and pass `--untested` only when the user says so.
+5. `$SATORY release --version X.Y.Z --merge direct|pr` (`--milestone <id>` is the oldest open one by default).
+   It merges main into the milestone branch first (a fix pushed to main), moves Unreleased into the version in
+   the changelog, merges into main, tags `vX.Y.Z` and pushes; the later milestone branches get the release at
+   the next boundary between two tasks. Show the result: `pushed`, the pull request (`pr`), and that CI
+   publishes it (the GitHub Actions run of main). A pull request whose checks failed is left open
+   (`stage: "checks"`): show the failed checks; nothing reached main.
+6. After it, the acceptance environment shows the next milestone once that one is finished.
+
+A fix for production after a release is a task in the next open milestone (`/satory-devteam:request`), or a
+commit pushed to main by hand: the build merges main into the milestone branches at the next boundary.
+
 ## 1. Preliminary checks
 - `$SATORY status`: you are on `main`, no tasks are in progress, staging is `healthy`.
 - `git status` is clean.

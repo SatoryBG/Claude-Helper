@@ -45,6 +45,11 @@ Follow the "Replanning" and "Plan" rules of `${CLAUDE_PLUGIN_ROOT}/skills/archit
 - Architecture: does it fit `docs/ARCHITECTURE.md` and the ADRs? If it needs a decision (a new
   dependency, a data model change, an integration), write an ADR or update the architecture and say so.
 - Where it goes. Offer the user the options that make sense, with your recommendation first:
+  - With milestone branches (`milestone_branches` in `plan json`), a defect found in the acceptance environment
+    belongs to the milestone under test (`$SATORY acceptance`: the oldest open one): give the fix that milestone
+    and `insert_before` the first task still to do. It runs first, on that milestone's branch, the acceptance
+    environment is updated after it, and it is carried into the later branches. A defect found in production
+    after a release goes into the current milestone.
   - **a fix now** - one new task ahead of everything still to do (for a defect or a change to something
     built that later work relies on). Several fixes are one task with `subtasks` (`{title, description,
     acceptance, questions}` each), because every task runs the whole cycle; a fix task still to do from

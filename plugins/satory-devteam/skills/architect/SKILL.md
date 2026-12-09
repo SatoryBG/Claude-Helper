@@ -102,7 +102,11 @@ For web apps and services also add `deploy` (`image`, `build`, `environments.sta
 `health`, `up`). Add `environments.preview` too (the user's own copy of the app, updated after every task,
 its data kept: like prod - no test API, no stubs - on its own port and compose project, with `backup` and
 `restore` commands for its data), and set `"ephemeral": true` on staging (it is then created for a task's
-rounds and removed after it). For libraries and CLI tools leave `deploy` empty. The commands do not work yet:
+rounds and removed after it). When the project's CI publishes production on a push to main (milestone branches,
+see the plugin README), add `environments.acceptance` too: the finished milestone the users test before its
+release, on its own port and compose project (`<name>-acceptance`), its data kept like preview; there is no
+local `prod` to deploy then, CI does it. Milestones are then release units: each one should be worth testing and
+publishing on its own. For libraries and CLI tools leave `deploy` empty. The commands do not work yet:
 task T-001 (devops) makes them work and may correct them.
 
 ## 6. Plan: `.satory/plan.json`

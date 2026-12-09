@@ -260,6 +260,44 @@ A separate `preview` can still be set (e.g. when staging is ephemeral):
   after it (`e2e_parallel.ports` base 8082: 8083, 8084 …), the stubs 100 higher (8182, 8183 …). Read from
   the compose files instead: staging on its own ports, the tests' copies on + 100 x a free slot.
 
+### Milestone branches: a CI that publishes main
+
+When a GitHub workflow of the project runs on a push to the main branch and publishes something (an image push,
+a registry, a deploy or a release step), satory never commits on main. `"milestone_branches": false` in
+`.satory/project.json` keeps the old way; `true` turns it on without such a workflow. The first command that
+could commit (a queued change, a task, a hand command) makes the work branch `milestone/next` from main;
+the first milestone branch is made from it and takes its place.
+
+- Every milestone gets its own branch, `milestone/<id>`, made from the newest one when its first task starts
+  (a `🌿` line). Its tasks start from it and land on it, it is pushed after every task, and staging follows the
+  newest branch. That branch is the work branch: the plan, the register of questions, the journal and the queue
+  of changes live there.
+- When a milestone is finished (nothing of it left to do, its milestone review done and the review's tasks, which
+  stay in that milestone, done too), its branch goes to the **acceptance** environment (a `🧪` line with the URL):
+  the users test it there while the build goes on with the next milestone on its own branch.
+- A fix from the acceptance test is a task of that milestone placed before the work still to do
+  (`/satory-devteam:request` does it). It starts from that milestone's branch with the plan and the requirements
+  of the work branch copied in, lands on it, the acceptance environment is updated, and the branch is merged
+  forward into the later ones. A conflict there (the same lines changed later) is reported and the next task
+  waits until it is merged by hand.
+- `/satory-devteam:release` takes the oldest finished milestone, and only when the acceptance environment runs
+  its last commit (`--untested` overrides): main is merged into it first, the changelog's Unreleased becomes the
+  version, and it is merged into main - directly (`--merge direct`, the default) or through a pull request that
+  waits for the CI checks (`--merge pr`, needs `gh`) - tagged `vX.Y.Z` and pushed. CI publishes it; nothing is
+  deployed locally. The user is asked which way every time.
+- main reaches the open milestone branches at every task start (a fix pushed to main by hand, a release commit):
+  the plan and the register keep the branch's side, the journal keeps both, and the changelog keeps main's
+  released sections with only the branch's own entries under Unreleased.
+- `satory acceptance` shows the open milestones, the released ones and what the acceptance environment runs;
+  `satory acceptance sync` updates it; `satory status` has the same under `branches`.
+
+```json
+"environments": {
+  "staging": {"url": "http://localhost:8081", "health": "/health", "up": "docker compose -p app-staging … up -d"},
+  "acceptance": {"url": "http://localhost:8082", "health": "/health", "up": "docker compose -p app-acceptance … up -d"}
+}
+```
+
 ### The whole e2e suite in parallel
 
 When the e2e tests share one database on staging, they run one after another, and a large suite takes
@@ -546,6 +584,15 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **2.0.0** - milestone branches for a project whose CI publishes production from main (detected from its GitHub
+  workflows; `milestone_branches` turns it on or off). Each milestone is built on its own branch, a finished one
+  goes to the new `acceptance` environment for the users' test while the next milestone goes on, fixes from that
+  test run on the tested milestone's branch and are merged forward, and `satory release` merges the accepted
+  milestone into main (directly or through a pull request that waits for CI) with its tag, without a local prod.
+  A task keeps the milestone it started in (blocked and resumed too); a milestone being released takes no new
+  task; the acceptance environment's state is written only after a healthy start.
+  In AGC-Documents-Signing every finished task went straight to production through main. A major version: the
+  build no longer commits to main in such a project, and the release works differently there.
 - **1.10.18** - one version at a time. A build moves to a newer satory by itself: at each boundary between two tasks
   it asks `satory version --boundary` and, when Claude Code has a newer one installed, stops there (`upgrade` in its
   result) for the orchestrator to start it again with the new version. Until then, a command run by hand that

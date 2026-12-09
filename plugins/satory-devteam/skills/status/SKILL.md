@@ -24,6 +24,9 @@ Talk to the user in the language they write in.
    - what runs now: `running` in the status (the agents of the build and how many minutes each has run;
      `runner` marks a CLI step such as a check) and `e2e_progress` when an e2e check runs;
    - what happened last: `tail -n 10 .satory/run/progress.log` (one line per event of the build);
+   - with milestone branches (`branches` in the status is set): the work branch, the open milestones (finished ones
+     wait for the users' acceptance test), the acceptance environment (URL, milestone, commit) and the released
+     milestones with their versions; a finished milestone is released with `/satory-devteam:release`;
    - staging (yours), a preview if set, prod: URL (`urls`), image, when; the tests' copy only when one
      runs now (`test_env` in the status); the remote;
    - where the history is: `docs/JOURNAL.md` (for humans; the agents do not read it);

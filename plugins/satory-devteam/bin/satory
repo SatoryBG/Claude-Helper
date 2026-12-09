@@ -20,6 +20,7 @@ import resource
 import shlex
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -206,8 +207,18 @@ class Project:
 
     # config
     @property
-    def main(self) -> str:
+    def release_branch(self) -> str:
+        """The branch production is published from (main_branch in .satory/project.json)."""
         return self.config.get("main_branch", "main")
+
+    @property
+    def main(self) -> str:
+        """The branch the work lands on between two tasks: the newest milestone branch when the project works
+        with milestone branches (its CI publishes main), else the main branch itself."""
+        wb = self.state.get("work_branch")
+        if wb and wb != self.release_branch and branch_mode(self) and self.branch_exists(wb):
+            return wb
+        return self.release_branch
 
     def cmd_timeout(self) -> int:
         """Seconds one command (build, test, e2e) may run; a growing e2e suite needs more."""
@@ -457,7 +468,7 @@ def push_quiet(p: Project, *args: str) -> str | None:
 
 # ------------------------------------------------------- commands & gates ---
 
-def run_cmds(p: Project, cmds: list[str], log: Path, env: dict) -> dict:
+def run_cmds(p: Project, cmds: list[str], log: Path, env: dict, cwd: Path | None = None) -> dict:
     if not cmds:
         return {"ok": True, "skipped": True}
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -477,7 +488,7 @@ def run_cmds(p: Project, cmds: list[str], log: Path, env: dict) -> dict:
             ru = resource.getrusage(resource.RUSAGE_CHILDREN)
             t0 = time.time()
             try:
-                code = subprocess.run(cmd, shell=True, executable="/bin/bash", cwd=p.root,
+                code = subprocess.run(cmd, shell=True, executable="/bin/bash", cwd=cwd or p.root,
                                       stdout=f, stderr=subprocess.STDOUT, env=env,
                                       timeout=p.cmd_timeout()).returncode
             except subprocess.TimeoutExpired:
@@ -2290,6 +2301,395 @@ def wait_health(url: str) -> bool:
     return False
 
 
+# ------------------------------------------------------- milestone branches ---
+# A project whose CI publishes production on every push to its main branch (or with "milestone_branches": true in
+# .satory/project.json) never gets a task merged into main directly: each milestone has its own branch
+# (milestone/<id>), its tasks land there, staging follows the newest one, a finished milestone goes to the
+# acceptance environment for the user's test, and `satory release` merges it into main, which publishes it.
+# "milestone_branches": false keeps the old way (every task on main).
+# The plan, the register of questions and the journal live on the newest milestone branch (the "work branch",
+# p.main); a task of an older milestone (a fix from the acceptance test) runs on that milestone's branch, with
+# the plan and the requirements of the work branch copied in, and is merged forward into the later branches.
+
+MS_PREFIX = "milestone/"
+SYNC_OURS = (".satory/plan.json", ".satory/questions.json", "docs/PLAN.md", "docs/QUESTIONS.md")
+SYNC_UNION = ("CHANGELOG.md", "docs/JOURNAL.md")
+SYNC_FROM_WORK = (*SYNC_OURS, "docs/JOURNAL.md", "docs/SPEC.md", "docs/UI.md")
+CI_PUBLISH = re.compile(r"build-push-action|docker\s+push|\bpush:\s*true|ghcr\.io|registry|deploy|publish|release", re.I)
+CI_PUSH = re.compile(r"^\s*push:\s*\n(?:[ \t]+.*\n|\s*\n)*?[ \t]+branches:\s*(\[[^\]\n]*\]|\n(?:[ \t]+-[^\n]*\n)+)", re.M)
+
+
+def ci_publishes(p: Project) -> bool:
+    """A GitHub workflow runs on a push to the main branch (it publishes what lands there)."""
+    rb = p.release_branch
+    for f in sorted((p.root / ".github" / "workflows").glob("*.y*ml")):
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace") + "\n"
+        except OSError:
+            continue
+        if not CI_PUBLISH.search(text):
+            continue  # a workflow that only tests main publishes nothing
+        for m in CI_PUSH.finditer(text):
+            if re.search(rf"(^|[\s\[,'\"-]){re.escape(rb)}($|[\s\],'\"])", m.group(1), re.M):
+                return True
+    return False
+
+
+def branch_mode(p: Project) -> bool:
+    v = p.config.get("milestone_branches")
+    if v is False:
+        return False
+    if v is True:
+        return True
+    if getattr(p, "_ci_publishes", None) is None:
+        p._ci_publishes = ci_publishes(p)
+    return p._ci_publishes
+
+
+def ms_path(p: Project) -> Path:
+    return p.run / "milestones.json"
+
+
+def ms_load(p: Project) -> dict:
+    """{milestone: {"branch", "created", "from", "ready", "released": {"version", "sha", "at", "merge"}}}: kept apart
+    from state.json, since a release runs by hand while the build may be in a long step that saves its state."""
+    return load_json(ms_path(p), {})
+
+
+def ms_save(p: Project, data: dict) -> None:
+    write_json(ms_path(p), data)
+
+
+def ms_order(plan: dict) -> list[str]:
+    ids = [m["id"] for m in plan.get("milestones", []) if m.get("id")]
+    for t in plan.get("tasks", []):
+        if t.get("milestone") and t["milestone"] not in ids:
+            ids.append(t["milestone"])
+    return ids
+
+
+def ms_open(p: Project, plan: dict | None = None) -> list[str]:
+    """The milestones with a branch that are not released yet, in plan order (the oldest first)."""
+    data, order = ms_load(p), ms_order(plan or p.plan())
+    mine = [m for m, i in data.items() if not i.get("released") and not i.get("superseded") and p.branch_exists(i["branch"])]
+    return sorted(mine, key=lambda m: (order.index(m) if m in order else len(order), data[m].get("created") or ""))
+
+
+def gitc(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def free_branch(p: Project, branch: str) -> None:
+    """Remove a temporary worktree of satory left behind (the CLI killed in a long build) that holds `branch`."""
+    p.git("worktree", "prune", check=False)
+    cur = {}
+    for ln in p.git("worktree", "list", "--porcelain", check=False).stdout.splitlines() + [""]:
+        if ln.startswith("worktree "):
+            cur = {"path": ln[9:]}
+        elif ln.startswith("branch "):
+            cur["branch"] = ln[7:].removeprefix("refs/heads/")
+        elif not ln and cur:
+            if cur.get("branch") == branch and "satory-wt-" in cur["path"]:
+                p.git("worktree", "remove", "--force", cur["path"], check=False)
+            cur = {}
+
+
+@contextlib.contextmanager
+def on_branch(p: Project, branch: str, detach: bool = False):
+    """A directory with `branch` checked out: the project itself when it is there, else a temporary worktree
+    (detached for a build, so that a worktree left behind never holds the branch)."""
+    if p.current_branch() == branch:
+        yield p.root
+        return
+    if not detach:
+        free_branch(p, branch)
+    wt = Path(tempfile.mkdtemp(prefix="satory-wt-"))
+    shutil.rmtree(wt)
+    p.git("worktree", "add", "-q", *(["--detach"] if detach else []), str(wt), branch)
+    try:
+        yield wt
+    finally:
+        p.git("worktree", "remove", "--force", str(wt), check=False)
+        p.git("worktree", "prune", check=False)
+
+
+def union_file(cwd: Path, path: str) -> bool:
+    """Resolve a conflicted file by keeping both sides (ours first): the changelog and the journal only grow."""
+    parts = {}
+    for n, key in ((1, "base"), (2, "ours"), (3, "theirs")):
+        r = gitc(cwd, "show", f":{n}:{path}")
+        parts[key] = r.stdout if r.returncode == 0 else ""
+    with tempfile.TemporaryDirectory() as d:
+        files = {}
+        for key, text in parts.items():
+            files[key] = Path(d) / key
+            files[key].write_text(text, encoding="utf-8")
+        r = gitc(cwd, "merge-file", "-p", "--union", str(files["ours"]), str(files["base"]), str(files["theirs"]))
+    if r.returncode < 0:
+        return False
+    (cwd / path).write_text(r.stdout, encoding="utf-8")
+    return gitc(cwd, "add", path).returncode == 0
+
+
+UNRELEASED = "## [Unreleased]"
+
+
+def changelog_rebase(ours: str, released: str) -> str:
+    """The changelog of a milestone branch after the main branch (with a new release) is merged into it: the
+    released sections as main has them, and under Unreleased only what this branch added since."""
+    if UNRELEASED not in ours or UNRELEASED not in released:
+        return ours
+    def split(text):
+        i = text.index(UNRELEASED) + len(UNRELEASED)
+        m = re.search(r"^## \[", text[i:], re.M)
+        j = i + m.start() if m else len(text)
+        return text[:i], text[i:j], text[j:]
+    _, block, _ = split(ours)
+    head, main_block, rest = split(released)
+    have = {ln.strip() for ln in block.splitlines() if ln.strip()}
+    extra, heading = [], None  # entries main has under Unreleased (a fix pushed there) that the branch has not
+    for ln in main_block.splitlines():
+        if ln.startswith("### "):
+            heading = ln
+        elif ln.strip() and ln.strip() not in have:
+            if heading and heading not in extra:
+                extra += ["", heading]
+            extra.append(ln)
+    if extra:
+        block = block.rstrip("\n") + "\n" + "\n".join(extra) + "\n"
+    done = {ln.strip() for ln in rest.splitlines() if ln.strip()}
+    kept, pending = [], []
+    for ln in block.splitlines():
+        if ln.startswith("### "):
+            pending = [ln]
+        elif not ln.strip():
+            (pending if pending else kept).append(ln)
+        elif ln.strip() in done:
+            continue
+        else:
+            kept += pending + [ln]
+            pending = []
+    body = "\n".join(kept).strip("\n")
+    return head + ("\n\n" + body + "\n\n" if body else "\n\n") + rest.lstrip("\n")
+
+
+def merge_into(p: Project, target: str, source: str, message: str) -> str | None:
+    """Merge `source` into `target` (no fast-forward). The plan and the register take the target's side, the
+    changelog and the journal keep both (after a release, the changelog takes main's released sections); any
+    other conflict aborts the merge and is returned."""
+    if p.git_ok("merge-base", "--is-ancestor", source, target):
+        return None
+    with on_branch(p, target) as cwd:
+        ours_log = gitc(cwd, "show", "HEAD:CHANGELOG.md")
+        r = gitc(cwd, "merge", "--no-ff", "--no-commit", "-q", source)
+        conflicted = gitc(cwd, "diff", "--name-only", "--diff-filter=U").stdout.split()
+        if r.returncode != 0 and not conflicted:
+            gitc(cwd, "merge", "--abort")
+            return (r.stderr or r.stdout).strip()[-300:] or "merge failed"
+        left = []
+        for f in conflicted:
+            if f in SYNC_OURS:
+                ok = gitc(cwd, "checkout", "--ours", "--", f).returncode == 0 and gitc(cwd, "add", f).returncode == 0
+            elif f in SYNC_UNION:
+                ok = union_file(cwd, f)
+            else:
+                ok = False
+            if not ok:
+                left.append(f)
+        if left:
+            gitc(cwd, "merge", "--abort")
+            return "conflict in " + ", ".join(left)
+        theirs_log = gitc(cwd, "show", f"{source}:CHANGELOG.md")
+        if source == p.release_branch and ours_log.returncode == 0 and theirs_log.returncode == 0:
+            fixed = changelog_rebase(ours_log.stdout, theirs_log.stdout)
+            (cwd / "CHANGELOG.md").write_text(fixed, encoding="utf-8")
+            gitc(cwd, "add", "CHANGELOG.md")
+        c = gitc(cwd, "commit", "-q", "-m", f"{message}\n\n{TRAILER}")
+        if c.returncode != 0:
+            gitc(cwd, "merge", "--abort")
+            return (c.stderr or c.stdout).strip()[-300:]
+    return None
+
+
+def fetch_release_branch(p: Project) -> None:
+    """Bring the main branch up to date with GitHub (a fix pushed there by hand), when it only moves forward."""
+    if p.git_ok("remote", "get-url", "origin") and p.current_branch() != p.release_branch:
+        p.git("fetch", "-q", "origin", f"{p.release_branch}:{p.release_branch}", check=False)
+
+
+def sync_branches(p: Project, plan: dict | None = None) -> list[str]:
+    """Every open milestone branch contains the main branch and the milestone branches before it: a fix
+    released or pushed to main, and a fix from an acceptance test, reach the later milestones."""
+    if not branch_mode(p):
+        return []
+    fetch_release_branch(p)
+    prev, errors = p.release_branch, []
+    for m in ms_open(p, plan):
+        b = ms_load(p)[m]["branch"]
+        if not p.git_ok("merge-base", "--is-ancestor", prev, b):
+            err = merge_into(p, b, prev, f"chore(branches): merge {prev} into {b}")
+            if err:
+                errors.append(f"{prev} -> {b}: {err}")
+                break
+            progress(p, f"🔀 {prev} merged into {b}")
+            push_quiet(p, "origin", b)
+        prev = b
+    return errors
+
+
+WORK_KEY = "next"
+
+
+def ensure_work_branch(p: Project) -> str | None:
+    """Milestone branches: nothing is committed on main, so a work branch exists before anything is (the queue, a
+    hand command, a task resumed from an older version). Until a milestone gets its own branch it is
+    milestone/next; the first milestone branch is made from it and takes its place."""
+    if not branch_mode(p):
+        return None
+    wb = p.state.get("work_branch")
+    if wb and wb != p.release_branch and p.branch_exists(wb):
+        return wb
+    if not p.git_ok("rev-parse", "--verify", "--quiet", p.release_branch):
+        return None
+    name = f"{MS_PREFIX}{WORK_KEY}"
+    if p.branch_exists(name) and not p.git_ok("merge-base", "--is-ancestor", p.release_branch, name):
+        p.git("branch", "-m", name, f"{name}-stale-{now('%Y%m%d%H%M%S')}")
+    if not p.branch_exists(name):
+        p.git("branch", name, p.release_branch)
+    data = ms_load(p)
+    data[WORK_KEY] = {"branch": name, "created": now(), "from": p.release_branch}
+    ms_save(p, data)
+    p.state["work_branch"] = name
+    p.save_state()
+    push_quiet(p, "origin", name)
+    if p.current_branch() == p.release_branch and not p.dirty():
+        p.git("checkout", "-q", name)
+    progress(p, f"🌿 milestone branches: the work goes on {name}; {p.release_branch} changes only with /satory-devteam:release")
+    return name
+
+
+def ms_of_branch(p: Project, branch: str) -> str | None:
+    return next((m for m, i in ms_load(p).items() if i.get("branch") == branch), None)
+
+
+def task_target(p: Project, plan: dict, t: dict) -> str:
+    """The branch a task starts from and lands on: its milestone's open branch; a new branch when its milestone
+    comes after the work branch's (or nothing is open yet); else the work branch."""
+    if not branch_mode(p):
+        return p.main
+    m = t.get("milestone") or "work"
+    data = ms_load(p)
+    info = data.get(m) or {}
+    if info and not info.get("released") and not info.get("releasing") and not info.get("superseded") \
+            and p.branch_exists(info["branch"]):
+        return info["branch"]
+    work = p.main
+    order = ms_order(plan)
+    cur = ms_of_branch(p, work)
+    later = cur is None or cur not in order or (m in order and order.index(m) > order.index(cur))
+    if info.get("releasing"):
+        return work  # its milestone is being released now: it goes out with the next one
+    if work != p.release_branch and not later:
+        return work
+    if info.get("released"):
+        if work != p.release_branch:
+            return work  # a task of a milestone already released: it goes out with the next one
+        m = f"{m}-{now('%Y%m%d')}"  # its branch is gone: a new one, never main itself
+    name = f"{MS_PREFIX}{m}"
+    if p.branch_exists(name):
+        p.git("branch", "-m", name, f"{name}-stale-{now('%Y%m%d%H%M%S')}")
+    p.git("branch", name, work)
+    data[m] = {"branch": name, "created": now(), "from": work}
+    if cur == WORK_KEY and cur in data:
+        data[cur]["superseded"] = name  # milestone/next had no tasks of its own: the new branch carries it
+    ms_save(p, data)
+    p.state["work_branch"] = name
+    p.save_state()
+    push_quiet(p, "origin", name)
+    progress(p, f"🌿 {m}: new branch {name} from {work} - its tasks land there and staging follows it; "
+                f"{p.release_branch} changes only with /satory-devteam:release")
+    return name
+
+
+def ms_complete(p: Project, plan: dict, m: str) -> bool:
+    tasks = [t for t in live_tasks(plan) if t.get("milestone") == m]
+    if not tasks or not all(t["status"] in ("done", "blocked") for t in tasks):
+        return False
+    if any((st.get("target") or "") == (ms_load(p).get(m) or {}).get("branch") for st in p.state.get("tasks", {}).values()):
+        return False
+    return p.config.get("milestone_review", True) is False or m in questions_load(p)["milestones_reviewed"]
+
+
+def build_branch_image(p: Project, branch: str, label: str) -> dict:
+    d = p.config.get("deploy") or {}
+    head = p.git("rev-parse", branch)
+    image = f"{d['image']}:{head[:12]}"
+    with on_branch(p, branch, detach=True) as cwd:
+        built = run_cmds(p, as_list(d.get("build")), p.logs / f"build-{label}.log",
+                         dict(p.env(), SATORY_IMAGE=image), cwd=cwd)
+    return {"ok": built["ok"], "image": image, "log": built.get("log"), "sha": head}
+
+
+def acceptance_sync(p: Project, plan: dict | None = None) -> dict:
+    """The oldest open milestone, once finished and reviewed, runs in the acceptance environment (the user's
+    test before the release); it is updated when a fix lands on that milestone's branch."""
+    if not branch_mode(p):
+        return {"ok": True, "skipped": True}
+    plan = plan or p.plan()
+    opens = ms_open(p, plan)
+    if not opens or not ms_complete(p, plan, opens[0]):
+        return {"ok": True, "milestone": None}
+    m = opens[0]
+    data = ms_load(p)
+    info = data[m]
+    head = p.git("rev-parse", info["branch"])
+    e = env_cfg(p, "acceptance")
+    first = not info.get("ready")
+    if first:
+        info["ready"] = now()
+        ms_save(p, data)
+    if not e:
+        if first:
+            progress(p, f"🧪 {m} is finished on {info['branch']}: no acceptance environment is set "
+                        f"(deploy.environments.acceptance) - test it from that branch, then /satory-devteam:release")
+        return {"ok": True, "milestone": m, "skipped": True, "branch": info["branch"]}
+    cur = (p.state.get("deploy") or {}).get("acceptance") or {}
+    if cur.get("commit") == head and cur.get("healthy"):
+        return {"ok": True, "milestone": m, "unchanged": True, "url": e["url"]}
+    built = build_branch_image(p, info["branch"], f"acceptance-{m}-{head[:12]}")
+    if not built["ok"]:
+        progress(p, f"⚠ acceptance: the image of {info['branch']} did not build ({built['log']})")
+        return {"ok": False, "stage": "build", "log": built["log"], "milestone": m}
+    res = deploy(p, "acceptance", image=built["image"], label=f"{m}-{head[:12]}", record=False)
+    # a fresh copy of the state: the build may have saved its own while this one built and deployed
+    p.state = load_json(p.state_path, {"tasks": {}, "deploy": {}})
+    prev = (p.state.setdefault("deploy", {}).get("acceptance") or {})
+    p.state["deploy"]["acceptance"] = {"image": built["image"], "at": now(), "healthy": bool(res.get("ok")),
+                                       "commit": head if res.get("ok") else prev.get("commit"),
+                                       "sha": head[:12], "milestone": m, "branch": info["branch"],
+                                       "previous": prev.get("image") if prev.get("image") != built["image"] else prev.get("previous")}
+    p.save_state()
+    if res.get("ok"):
+        progress(p, f"🧪 {m} {'is ready for the acceptance test' if first or cur.get('milestone') != m else 'updated in the acceptance environment'}: "
+                    f"{e['url']} ({head[:7]}) - once the users accept it, /satory-devteam:release merges it into {p.release_branch}")
+    else:
+        progress(p, f"⚠ acceptance: {m} did not start ({res.get('stage')}, {res.get('log')})")
+    return {**res, "milestone": m}
+
+
+def cmd_acceptance(p: Project, a) -> None:
+    if a.action == "sync":
+        return emit(acceptance_sync(p))
+    plan = p.plan()
+    data = ms_load(p)
+    emit({"ok": True, "mode": branch_mode(p), "work_branch": p.main, "release_branch": p.release_branch,
+          "milestones": [{"id": m, **data[m], "complete": ms_complete(p, plan, m),
+                          "head": p.git("rev-parse", "--short=12", data[m]["branch"])} for m in ms_open(p, plan)],
+          "released": {m: i["released"] for m, i in data.items() if i.get("released")},
+          "acceptance": {**((p.state.get("deploy") or {}).get("acceptance") or {}),
+                         **({"url": env_cfg(p, "acceptance")["url"]} if env_cfg(p, "acceptance").get("url") else {})}})
+
+
 # ----------------------------------------------------------- environments ---
 # staging is where the agents and the tests work: with "ephemeral": true it exists only while it is needed
 # (a task's round, a review of the running app) and is removed after the task, with its database. preview,
@@ -3136,7 +3536,7 @@ def e2e_sharded(p: Project, tid: str, rnd: int, cmds: list[str], log: Path, cfg:
             "seconds": round(seconds), "tests": total, "failed_count": failed}
 
 
-def deploy(p: Project, env_name: str, image: str | None = None, label: str = "") -> dict:
+def deploy(p: Project, env_name: str, image: str | None = None, label: str = "", record: bool = True) -> dict:
     d = p.config.get("deploy") or {}
     e = env_cfg(p, env_name)
     if not e:
@@ -3155,6 +3555,9 @@ def deploy(p: Project, env_name: str, image: str | None = None, label: str = "")
         return {"ok": False, "stage": "up", "log": up["log"], "image": image}
     health_url = e["url"].rstrip("/") + e.get("health", "")
     healthy = wait_health(health_url)
+    if not record:
+        return {"ok": healthy, "stage": "health" if not healthy else "done", "url": e["url"],
+                "health_url": health_url, "image": image, "log": up["log"]}
     previous = p.state.setdefault("deploy", {}).get(env_name, {})
     p.state["deploy"][env_name] = {"image": image, "sha": sha, "at": now(), "healthy": healthy,
                                    "previous": previous.get("image") if previous.get("image") != image
@@ -4150,6 +4553,8 @@ def cmd_plan(p: Project, a) -> None:
               "critical_questions_gate": p.config.get("critical_questions_gate", True) is not False,
               "qa_adapt_earlier": p.config.get("qa_adapt_earlier", True) is not False,
               "milestones": plan.get("milestones", []),
+              # milestone branches (CI publishes main): the reviews' tasks stay in the reviewed milestone
+              "milestone_branches": branch_mode(p),
               # a dropped task is not part of the work: the build never sees it, nor waits for it
               "tasks": [plan_task_json(p, t, by_id, getattr(a, "brief", False), reviewed, dropped)
                         for t in live_tasks(plan)],
@@ -4170,9 +4575,24 @@ def cmd_task_start(p: Project, a) -> None:
         elif p.dirty():
             st.pop("resume_at", None)  # a round was changing files: it starts again with Dev
             st["checkpoint"] = checkpoint(p, tid, "resume (uncommitted work)")
-        main_head = p.git("rev-parse", p.main)
-        if p.git("merge-base", p.main, branch) != main_head:
-            r = p.git("rebase", "-q", p.main, check=False)
+        if branch_mode(p):
+            ensure_work_branch(p)
+            target = st.get("target")
+            tm = ms_of_branch(p, target) if target else None
+            if not target or not p.branch_exists(target) or (tm and (ms_load(p)[tm].get("released")
+                                                                       or ms_load(p)[tm].get("releasing")
+                                                                       or ms_load(p)[tm].get("superseded"))):
+                target = p.main  # resumed from an older version, or its milestone went out meanwhile
+            st["target"] = target
+        else:
+            target = st.get("target") or p.main
+            if not p.branch_exists(target):
+                target = p.main
+                st.pop("target", None)
+            st.pop("control_base", None)
+        main_head = p.git("rev-parse", target)
+        if p.git("merge-base", target, branch) != main_head:
+            r = p.git("rebase", "-q", target, check=False)
             if r.returncode != 0:
                 p.git("rebase", "--abort", check=False)
                 p.git("branch", "-m", branch, f"{branch}-stale-{now('%Y%m%d%H%M%S')}")
@@ -4182,10 +4602,16 @@ def cmd_task_start(p: Project, a) -> None:
             if st.get("base") != main_head:  # rebased onto a newer main: Dev's round goes again on the new code
                 st.pop("resume_at", None)
             st["base"] = main_head
+            if target != p.main:
+                st["control_base"] = p.git("rev-parse", p.main)
+                sync_from_work(p, tid)
+            else:
+                st.pop("control_base", None)
             write_task_file(p, t)
             st["checkpoint"] = checkpoint(p, tid, "resume")
             resumed = True
     if not resumed:
+        ensure_work_branch(p)
         if p.current_branch() != p.main:
             if p.dirty():
                 raise SatoryError("working tree is dirty; commit or stash before starting a task")
@@ -4194,12 +4620,21 @@ def cmd_task_start(p: Project, a) -> None:
             raise SatoryError(f"{p.main} has uncommitted changes; commit them before starting a task")
         if p.branch_exists(branch):
             p.git("branch", "-m", branch, f"{branch}-stale-{now('%Y%m%d%H%M%S')}")
-        base = p.git("rev-parse", "HEAD")
-        p.git("checkout", "-q", "-b", branch)
+        errors = sync_branches(p, plan)
+        if errors:
+            raise SatoryError("the milestone branches could not be merged (" + "; ".join(errors) + "): merge them by "
+                              "hand (git merge in a worktree of the later branch), then run the build again")
+        target = task_target(p, plan, t)
+        base = p.git("rev-parse", target)
+        p.git("checkout", "-q", "-b", branch, target)
+        extra = {"target": target} if branch_mode(p) else {}
+        if target != p.main:  # a task of an older milestone: the plan and the requirements of the work branch
+            extra["control_base"] = p.git("rev-parse", p.main)
+            sync_from_work(p, tid)
         listed, names = test_names(p, tid, cache=True)  # the new branch is main's state here
         write_task_file(p, t)
         st = {"branch": branch, "base": base, "rounds": (st or {}).get("rounds", 0),
-              "known_tests": sorted(names), "test_list_ok": listed, "started": now()}
+              "known_tests": sorted(names), "test_list_ok": listed, "started": now(), **extra}
         merge_case_counts(st, names)
         st["checkpoint"] = checkpoint(p, tid, "start")
     if not resumed:  # a fresh start: the notes and the digest of an abandoned branch would mislead
@@ -5872,11 +6307,26 @@ def deployment_undocumented(p: Project) -> tuple[str | None, list[str]]:
 
 def main_unchanged(p: Project, st: dict, tid: str) -> None:
     """main changes only between tasks; everything else waits in the queue (satory queue)."""
-    head = p.git("rev-parse", p.main)
-    if head != st["base"]:
-        raise SatoryError(f"{p.main} changed while {tid} ran ({st['base'][:12]} -> {head[:12]}); changes to "
-                          f"{p.main} go through `satory queue` and are applied between tasks. Run the build again: "
-                          f"the task is rebased onto {p.main} and goes on.")
+    target = st.get("target") or p.main
+    for br, base in ((target, st["base"]), (p.main, st.get("control_base") if target != p.main else None)):
+        if not base:
+            continue
+        head = p.git("rev-parse", br)
+        if head != base:
+            raise SatoryError(f"{br} changed while {tid} ran ({base[:12]} -> {head[:12]}); changes to "
+                              f"{br} go through `satory queue` and are applied between tasks. Run the build again: "
+                              f"the task is rebased onto {br} and goes on.")
+
+
+def sync_from_work(p: Project, tid: str) -> None:
+    """A task of an older milestone works with the plan, the register and the requirements of the work branch."""
+    files = [f for f in SYNC_FROM_WORK if p.git_ok("cat-file", "-e", f"{p.main}:{f}")]
+    if not files:
+        return
+    p.git("checkout", p.main, "--", *files)
+    if p.git("status", "--porcelain", "--", *files):
+        p.git("add", "--", *files)
+        p.git("commit", "-q", "-m", f"chore({tid}): the plan and the requirements of {p.main}\n\n{TRAILER}")
 
 
 def cmd_task_finish(p: Project, a) -> None:
@@ -5894,9 +6344,39 @@ def cmd_task_finish(p: Project, a) -> None:
                        else "the technical writer may change only documentation")
     checkpoint(p, tid, "docs")
     branch = st["branch"]
-    p.git("checkout", "-q", p.main)
-    r = p.git("merge", "--squash", branch, check=False)
-    if r.returncode != 0:
+    target = st.get("target") or p.main
+    forward_error = None
+    if target != p.main:
+        # a task of an older milestone: its work lands on that milestone's branch, then goes forward into the later
+        # ones; the plan and the journal are written on the work branch
+        free_branch(p, target)
+        p.git("checkout", "-q", target)
+        r = p.git("merge", "--squash", branch, check=False)
+        if r.returncode != 0:
+            p.git("reset", "-q", "--hard", "HEAD")
+            p.git("checkout", "-q", branch)
+            raise SatoryError(f"squash merge of {branch} into {target} failed: {(r.stderr or r.stdout).strip()}")
+        p.git("commit", "-q", "-m", f"{'build' if t['owner'] == 'devops' else 'feat'}({tid}): {t['title']}\n\n"
+                                    f"Rounds: {st['rounds']} · details: docs/tasks/{tid}.md\n\n{TRAILER}")
+        push_quiet(p, "origin", target)
+        p.git("checkout", "-q", p.main)
+        errors = sync_branches(p)
+        if not errors and not p.git_ok("merge-base", "--is-ancestor", target, p.main):
+            # its milestone was released (or superseded) while it ran: the fix goes on with the work branch
+            err = merge_into(p, p.main, target, f"chore(branches): merge {target} into {p.main}")
+            if err:
+                errors.append(f"{target} -> {p.main}: {err}")
+        forward_error = "; ".join(errors) or None
+        if forward_error:
+            progress(p, f"⚠ {tid} landed on {target}, but it could not be merged forward ({forward_error}): "
+                        f"merge by hand before the next task")
+        plan = p.plan()
+        t = p.task(plan, tid)
+        r = None
+    else:
+        p.git("checkout", "-q", p.main)
+        r = p.git("merge", "--squash", branch, check=False)
+    if r is not None and r.returncode != 0:
         p.git("reset", "-q", "--hard", "HEAD")
         p.git("checkout", "-q", branch)
         raise SatoryError(f"squash merge of {branch} failed: {(r.stderr or r.stdout).strip()}")
@@ -5911,8 +6391,11 @@ def cmd_task_finish(p: Project, a) -> None:
     render_plan(p, plan)
     p.git("add", "-A")
     kind = "build" if t["owner"] == "devops" else "feat"
-    p.git("commit", "-q", "-m",
-          f"{kind}({tid}): {t['title']}\n\nRounds: {st['rounds']} · details: docs/tasks/{tid}.md\n\n{TRAILER}")
+    if target != p.main:
+        p.git("commit", "-q", "-m", f"chore(plan): {tid} done on {target}\n\n{TRAILER}")
+    else:
+        p.git("commit", "-q", "-m",
+              f"{kind}({tid}): {t['title']}\n\nRounds: {st['rounds']} · details: docs/tasks/{tid}.md\n\n{TRAILER}")
     commit = p.git("rev-parse", "HEAD")
     p.git("branch", "-D", branch)
     p.save_state()
@@ -5948,11 +6431,14 @@ def cmd_task_finish(p: Project, a) -> None:
     updated = ", preview updated" if preview.get("ok") and not preview.get("skipped") else (
         ", preview NOT updated" if not preview.get("skipped") else "")
     updated += ", staging updated" if staging.get("ok") and not staging.get("skipped") else ""
-    progress(p, f"✓ {tid} done in {st['rounds']} round(s) ({commit[:7]}){', pushed' if pushed else ''}{updated}"
+    on = f" on {target}" if target != p.main or branch_mode(p) else ""
+    progress(p, f"✓ {tid} done in {st['rounds']} round(s) ({commit[:7]}){on}{', pushed' if pushed else ''}{updated}"
                 f" - {done_count(p, plan)}")
+    acceptance = acceptance_sync(p, plan)
     cleanup = docker_cleanup(p)  # after the deploy: the new images are the environments' now
-    emit({"ok": True, "commit": commit, "violations": violations, "pushed": pushed,
-          "push_error": push_error, "staging": staging, "preview": preview, "docker_cleanup": cleanup})
+    emit({"ok": True, "commit": commit, "violations": violations, "pushed": pushed, "target": target,
+          "forward_error": forward_error, "push_error": push_error, "staging": staging, "preview": preview,
+          "acceptance": acceptance, "docker_cleanup": cleanup})
 
 
 def cmd_task_block(p: Project, a) -> None:
@@ -6107,7 +6593,141 @@ def cmd_deploy(p: Project, a) -> None:
     emit(deploy(p, a.env, image=image, label="manual"))
 
 
+def changelog_cut(cwd: Path, version: str) -> bool:
+    changelog = cwd / "CHANGELOG.md"
+    if not changelog.exists():
+        return False
+    text = changelog.read_text(encoding="utf-8")
+    marker = "## [Unreleased]"
+    if marker not in text or f"## [{version}]" in text:
+        return False
+    changelog.write_text(text.replace(marker, f"{marker}\n\n## [{version}] - {now('%Y-%m-%d')}", 1), encoding="utf-8")
+    return True
+
+
+def release_milestone(p: Project, a) -> None:
+    """Milestone branches: merge the oldest open milestone, accepted by the users, into the main branch (directly or
+    through a pull request that waits for CI) with its version tag; CI publishes it. Nothing is deployed here."""
+    version = a.version.lstrip("v")
+    tag, rb = f"v{version}", p.release_branch
+    plan = p.plan()
+    opens = ms_open(p, plan)
+    if not opens:
+        raise SatoryError("no milestone branch waits for a release")
+    m = a.milestone or opens[0]
+    if m not in opens:
+        raise SatoryError(f"{m} has no open milestone branch (open: {', '.join(opens)})")
+    if m != opens[0]:
+        raise SatoryError(f"{opens[0]} goes to {rb} first: the milestones are released in order")
+    if not ms_complete(p, plan, m):
+        left = [t["id"] for t in live_tasks(plan) if t.get("milestone") == m and t["status"] not in ("done", "blocked")]
+        raise SatoryError(f"{m} is not finished" + (f": {', '.join(left)} still to do" if left else
+                                                     " (its milestone review has not run, or one of its tasks runs now)"))
+    if p.git_ok("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"):
+        raise SatoryError(f"the tag {tag} exists already")
+    data = ms_load(p)
+    data[m]["releasing"] = now()  # a task of this milestone started from now on goes to the work branch
+    ms_save(p, data)
+    try:
+        return _release_milestone(p, a, plan, m, version, tag, rb)
+    finally:
+        data = ms_load(p)
+        if m in data:
+            data[m].pop("releasing", None)
+            ms_save(p, data)
+
+
+def _release_milestone(p: Project, a, plan: dict, m: str, version: str, tag: str, rb: str) -> None:
+    b = ms_load(p)[m]["branch"]
+    if any(st.get("target") == b for st in load_json(p.state_path, {"tasks": {}}).get("tasks", {}).values()):
+        raise SatoryError(f"a task runs on {b} now: release it after that task")
+    fetch_release_branch(p)
+    if not p.git_ok("merge-base", "--is-ancestor", rb, b):  # a fix pushed to main reaches the milestone first
+        err = merge_into(p, b, rb, f"chore(branches): merge {rb} into {b}")
+        if err:
+            raise SatoryError(f"{rb} could not be merged into {b} ({err}): merge it by hand, then release again")
+    head = p.git("rev-parse", b)
+    acc = (p.state.get("deploy") or {}).get("acceptance") or {}
+    seen = acc.get("commit")
+    only_log = bool(seen) and p.git_ok("cat-file", "-e", seen) and p.git_ok("merge-base", "--is-ancestor", seen, head) and \
+        set(p.git("diff", "--name-only", seen, head).split()) <= {"CHANGELOG.md"}  # a release that stopped at CI
+    if env_cfg(p, "acceptance") and seen != head and not only_log and not a.untested:
+        raise SatoryError(f"the acceptance environment runs {str(acc.get('commit') or 'nothing')[:7]}, not {b} at "
+                          f"{head[:7]}: run `satory acceptance sync` and let the users look again, or pass --untested")
+    with on_branch(p, b) as cwd:  # the version goes into the changelog on the milestone branch
+        if changelog_cut(cwd, version):
+            gitc(cwd, "add", "CHANGELOG.md")
+            gitc(cwd, "commit", "-q", "-m", f"chore(release): {tag}\n\n{TRAILER}")
+    has_origin = p.git_ok("remote", "get-url", "origin")
+    pr_url = None
+    if a.merge == "pr":
+        if not has_origin or not shutil.which("gh"):
+            raise SatoryError("a pull request needs a GitHub remote and the gh CLI; use --merge direct")
+        err = push_quiet(p, "origin", b)
+        if err:
+            raise SatoryError(f"push of {b} failed: {err}")
+        title = next((x.get("title") for x in plan.get("milestones", []) if x.get("id") == m), m)
+        r = subprocess.run(["gh", "pr", "create", "--base", rb, "--head", b, "--title", f"Release {tag}: {title}",
+                            "--body", f"Milestone {m}, accepted by the users in the acceptance environment.\n\n"
+                                      f"Merged by `satory release` after the checks pass."],
+                           cwd=p.root, capture_output=True, text=True)
+        out = (r.stdout or "").strip()
+        if r.returncode != 0 and "already exists" not in (r.stderr or ""):
+            raise SatoryError(f"gh pr create: {(r.stderr or r.stdout).strip()[-300:]}")
+        pr_url = out.splitlines()[-1] if out else None
+        ref = pr_url or b
+        progress(p, f"⏳ {tag}: pull request {ref} - waiting for its checks (up to {a.ci_timeout} min)")
+        time.sleep(20)  # the checks register a few seconds after the pull request
+        try:
+            c = subprocess.run(["gh", "pr", "checks", ref, "--watch", "--fail-fast", "--interval", "30"],
+                               cwd=p.root, capture_output=True, text=True, timeout=a.ci_timeout * 60)
+            checks_ok, checks_out = c.returncode == 0, (c.stdout or c.stderr).strip()[-1500:]
+        except subprocess.TimeoutExpired:
+            checks_ok, checks_out = False, f"the checks did not finish in {a.ci_timeout} min"
+        if not checks_ok and "no checks reported" not in checks_out:
+            progress(p, f"⛔ {tag}: the checks of {ref} failed - nothing was merged into {rb}")
+            return emit({"ok": False, "stage": "checks", "pr": pr_url, "checks": checks_out, "milestone": m})
+        r = subprocess.run(["gh", "pr", "merge", ref, "--merge", "--subject", f"release: {tag} ({m})"],
+                           cwd=p.root, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SatoryError(f"gh pr merge: {(r.stderr or r.stdout).strip()[-300:]}")
+        p.git("fetch", "-q", "origin", f"{rb}:{rb}", check=False)
+        if not p.git_ok("merge-base", "--is-ancestor", b, rb):
+            raise SatoryError(f"the pull request was merged, but {rb} does not contain {b} yet: fetch it and tag {tag} by hand")
+        p.git("tag", "-a", tag, "-m", tag, rb)
+        pushed = push_quiet(p, "origin", tag) is None
+    else:
+        with on_branch(p, rb) as cwd:
+            r = gitc(cwd, "merge", "--no-ff", "-q", "-m", f"release: {tag} ({m})\n\n{TRAILER}", b)
+            if r.returncode != 0:
+                gitc(cwd, "merge", "--abort")
+                raise SatoryError(f"merge of {b} into {rb} failed: {(r.stderr or r.stdout).strip()[-300:]}")
+            gitc(cwd, "tag", "-a", tag, "-m", tag)
+        pushed = None
+        if has_origin:
+            err = push_quiet(p, "--follow-tags", "origin", rb)
+            pushed = err is None
+            if err:
+                progress(p, f"⚠ {tag}: merged into {rb} here, but the push failed ({err}) - push it by hand to publish")
+    commit = p.git("rev-parse", rb)
+    data = ms_load(p)
+    data[m]["released"] = {"version": version, "sha": commit, "at": now(), "merge": a.merge,
+                           **({"pr": pr_url} if pr_url else {})}
+    ms_save(p, data)
+    journal_pending(p, tag, "release", None, "release",
+                    f"{m} released: {b} merged into {rb} ({a.merge}{', ' + pr_url if pr_url else ''}), tag {tag}"
+                    + ("; CI publishes it" if pushed else "; not pushed"))
+    synced = []
+    if not p.state.get("tasks") and not p.dirty() and p.current_branch() == p.main:
+        synced = sync_branches(p)  # the release commit reaches the later milestones now; else at the next task
+    emit({"ok": pushed is not False, "version": version, "milestone": m, "branch": b, "merge": a.merge, "commit": commit,
+          "pr": pr_url, "pushed": pushed, "sync_errors": synced,
+          "note": f"{rb} publishes through CI; the acceptance environment shows the next milestone once it is finished"})
+
+
 def cmd_release(p: Project, a) -> None:
+    if branch_mode(p):
+        return release_milestone(p, a)
     version = a.version.lstrip("v")
     if p.current_branch() != p.main or p.dirty():
         raise SatoryError(f"release needs a clean {p.main}")
@@ -6167,7 +6787,23 @@ def cmd_status(p: Project, a) -> None:
           "your_env": your_env(p),
           "e2e_progress": e2e_progress(p) or None,
           "stages": stages_summary(p),
-          "remote": p.git("remote", "get-url", "origin") if p.git_ok("remote", "get-url", "origin") else None})
+          "remote": p.git("remote", "get-url", "origin") if p.git_ok("remote", "get-url", "origin") else None,
+          "branches": branches_summary(p, plan)})
+
+
+def branches_summary(p: Project, plan: dict) -> dict | None:
+    """Milestone branches: the work branch, the open milestones (finished or not) and the acceptance environment."""
+    if not branch_mode(p):
+        return None
+    data = ms_load(p)
+    acc = (p.state.get("deploy") or {}).get("acceptance") or {}
+    e = env_cfg(p, "acceptance")
+    return {"work_branch": p.main, "release_branch": p.release_branch,
+            "open": [{"milestone": m, "branch": data[m]["branch"], "finished": ms_complete(p, plan, m),
+                      "ready": data[m].get("ready")} for m in ms_open(p, plan)],
+            "released": [{"milestone": m, **i["released"]} for m, i in data.items() if i.get("released")],
+            "acceptance": {"url": e.get("url"), "milestone": acc.get("milestone"), "commit": acc.get("sha"),
+                           "at": acc.get("at"), "healthy": acc.get("healthy")} if e else None}
 
 
 E2E_DONE = re.compile(rb"\[(\d+)/(\d+)\]")
@@ -6886,6 +7522,14 @@ def main() -> None:
                    help="staging: deploy this work tree to staging itself, also from a task branch (the user's own call)")
     s = sub.add_parser("release")
     s.add_argument("--version", required=True)
+    s.add_argument("--milestone", help="milestone branches: the milestone to release (the oldest open one)")
+    s.add_argument("--merge", choices=["direct", "pr"], default="direct",
+                   help="milestone branches: merge into main directly, or through a pull request that waits for CI")
+    s.add_argument("--untested", action="store_true",
+                   help="milestone branches: release although the acceptance environment runs another commit")
+    s.add_argument("--ci-timeout", type=int, default=180, help="minutes to wait for the pull request's checks")
+    s = sub.add_parser("acceptance")
+    s.add_argument("action", choices=["status", "sync"], nargs="?", default="status")
 
     a = ap.parse_args()
     try:
@@ -6903,11 +7547,13 @@ def main() -> None:
             except OSError:
                 pass
         delegate_to_build(p, a)
+        if a.cmd in ("queue", "plan", "task", "question") and branch_mode(p):
+            ensure_work_branch(p)  # never a commit on main
         if a.cmd in ("step", "plan") or (a.cmd == "task" and getattr(a, "action", "") == "start"):
             global EMIT_EXTRA
             EMIT_EXTRA = lambda: usage_pause(p)
         handlers = {"where": cmd_where, "workflow": cmd_workflow, "status": cmd_status, "plan": cmd_plan, "step": cmd_step,
-                    "deploy": cmd_deploy, "release": cmd_release, "wait": cmd_wait, "milestone-e2e": cmd_milestone_e2e, "stall": cmd_stall, "disk": cmd_disk, "qa-check": cmd_qa_check, "parallel": cmd_parallel, "env": cmd_env, "watch": cmd_watch, "usage": cmd_usage, "stop": cmd_stop, "question": cmd_question,
+                    "deploy": cmd_deploy, "release": cmd_release, "acceptance": cmd_acceptance, "wait": cmd_wait, "milestone-e2e": cmd_milestone_e2e, "stall": cmd_stall, "disk": cmd_disk, "qa-check": cmd_qa_check, "parallel": cmd_parallel, "env": cmd_env, "watch": cmd_watch, "usage": cmd_usage, "stop": cmd_stop, "question": cmd_question,
                     "queue": cmd_queue, "polish": cmd_polish, "design": cmd_design, "spec": cmd_spec,
                     "finding": cmd_finding, "coverage": cmd_coverage, "ux": cmd_ux, "version": cmd_version}
         if a.cmd == "task":

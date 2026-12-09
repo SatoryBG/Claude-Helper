@@ -49,6 +49,13 @@ Workflow. CLI: `SATORY="python3 ${CLAUDE_PLUGIN_ROOT}/bin/satory"`.
    - On each event, write the user one short line in their language (what happened, in plain words; no
      tool calls needed). Several events that arrive together are one line or a few short bullets.
    - When the monitor expires and the workflow is still running, start it again the same way.
+   - **Milestone branches** (the project's CI publishes main; `milestone_branches` in `plan json`): no task lands on
+     main. A `🌿` line: a milestone got its branch (`milestone/<id>`), its tasks land there and staging follows it.
+     A `🧪` line: a finished milestone is ready for the users' acceptance test (the URL) - tell the user plainly,
+     with the URL, that it waits for their test and then `/satory-devteam:release`; the build goes on with the next
+     milestone meanwhile. A `🔀` line: main or an older milestone was merged into a later branch. A `⚠ … could not
+     be merged forward` line: a fix of an older milestone conflicts with a later branch - the next task start
+     stops until it is merged by hand (show the files; offer to resolve it in a worktree of the later branch).
    - **Disk space** (a `🧹 Docker cleaned` line after a finished task: the project's old images, unused anonymous
      volumes and old build cache were removed): say how much was freed. When the line says the WSL disk does not
      shrink by itself, run `$SATORY disk` and give the user its `steps` as a short numbered list (the cleaning of the
