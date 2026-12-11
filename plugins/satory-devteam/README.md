@@ -584,6 +584,9 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **2.0.1** - the documentation check accepts a changelog entry that names the task and was added earlier in the
+  task (Dev often writes it in a round): before, the writer found nothing to add, the check saw no change in its own
+  step and sent it again for nothing (AGC-Documents-Signing T-170, T-171).
 - **2.0.0** - milestone branches for a project whose CI publishes production from main (detected from its GitHub
   workflows; `milestone_branches` turns it on or off). Each milestone is built on its own branch, a finished one
   goes to the new `acceptance` environment for the users' test while the next milestone goes on, fixes from that

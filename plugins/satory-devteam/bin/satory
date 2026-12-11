@@ -6248,6 +6248,12 @@ def cmd_step(p: Project, a) -> None:
         changelog = p.root / "CHANGELOG.md"
         has_entry = ("CHANGELOG.md" in changed and changelog.exists()
                      and tid in changelog.read_text(encoding="utf-8"))
+        if not has_entry and changelog.exists() and st.get("base"):
+            # the entry may come from an earlier step of the task (Dev wrote it in a round): an added line of the
+            # task's diff that names the task counts, so the writer is not sent again for nothing
+            diff = p.git("diff", st["base"], "--", "CHANGELOG.md", check=False)
+            has_entry = any(ln.startswith("+") and not ln.startswith("+++") and tid in ln
+                            for ln in (diff.stdout if diff.returncode == 0 else "").splitlines())
         doc, missing = deployment_undocumented(p)
         emit({"ok": has_entry and not missing, "changelog": has_entry, "changed": sorted(changed),
               "deployment_doc": doc, "undocumented": missing})
