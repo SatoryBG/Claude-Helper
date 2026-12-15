@@ -3707,6 +3707,17 @@ RELAY_MAX_BYTES = 20000
 RELAY_PART_CHARS = 10000
 
 
+def relay_cuts(data: str) -> list[int]:
+    """Where a large output is cut into parts: after a "}," that a "{" follows (between two records), never inside a
+    word - a runner given a part that ended in the middle of a title "completed" it, and the cksum failed every time."""
+    cuts, i = [0], 0
+    while len(data) - i > RELAY_PART_CHARS:
+        at = data.rfind("},{", i + RELAY_PART_CHARS // 2, i + RELAY_PART_CHARS)
+        i = at + 2 if at >= 0 else i + RELAY_PART_CHARS
+        cuts.append(i)
+    return cuts + [len(data)]
+
+
 def cmd_wait(p: Project, a) -> None:
     """Wait for a step the workflow ran with captured output (`captured` in satory-build.js) and print its stdout.
 
@@ -3741,10 +3752,11 @@ def cmd_wait(p: Project, a) -> None:
     # the build stopped). Each part is framed and the whole carries its POSIX cksum, checked by the workflow.
     data = out.rstrip("\n")
     if a.part:
-        parts = max(1, -(-len(data) // RELAY_PART_CHARS))
+        cuts = relay_cuts(data)
+        parts = len(cuts) - 1
         if a.part > parts:
             return emit({"ok": False, "error": f"step {a.id} has {parts} part(s), not {a.part}"})
-        chunk = data[(a.part - 1) * RELAY_PART_CHARS:a.part * RELAY_PART_CHARS]
+        chunk = data[cuts[a.part - 1]:cuts[a.part]]
         sys.stdout.write(f"SATORY-PART {a.part}/{parts} {posix_cksum(data.encode('utf-8'))}\n{chunk}\nSATORY-PART-END\n")
         return
     if len(data.encode("utf-8")) > RELAY_MAX_BYTES:

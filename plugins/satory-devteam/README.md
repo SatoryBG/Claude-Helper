@@ -584,6 +584,9 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **2.0.3** - the parts of a large output are cut between two records (after a `},` that a `{` follows), never
+  inside a word: a runner given a part that ended in the middle of a title completed it, the cksum failed three times
+  and the build stopped.
 - **2.0.2** - a large output of a build step (over 20 KB) reaches the workflow in framed parts checked by their
   cksum (`satory wait <id> --part N`): Claude Code moves a long Bash result into a file, and the runner returned the
   preview's note in place of the data - at 243 tasks `plan json --brief` came back with no task list and the build
