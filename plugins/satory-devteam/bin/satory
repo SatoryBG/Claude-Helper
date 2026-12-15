@@ -3701,6 +3701,12 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+# The largest output the runner relays in one piece, and the size of one part of a larger one. Claude Code moves a
+# Bash result of about 30 000 characters into a file; a part of 10 000 characters stays far below it, Cyrillic too.
+RELAY_MAX_BYTES = 20000
+RELAY_PART_CHARS = 10000
+
+
 def cmd_wait(p: Project, a) -> None:
     """Wait for a step the workflow ran with captured output (`captured` in satory-build.js) and print its stdout.
 
@@ -3729,6 +3735,20 @@ def cmd_wait(p: Project, a) -> None:
         tail = err_f.read_text(errors="replace")[-500:] if err_f.exists() else ""
         return emit({"ok": False, "error": f"step {a.id} exited with code {done_f.read_text().strip()} "
                                            f"without output: {tail}"})
+    # A large output goes to the workflow in parts: Claude Code keeps a long Bash result in a file and shows the
+    # runner only a preview, and the runner then returned the preview's note in place of the data (in
+    # AGC-Documents-Signing `plan json --brief` at 243 tasks came back with "tasks": "see full output at ..." and
+    # the build stopped). Each part is framed and the whole carries its POSIX cksum, checked by the workflow.
+    data = out.rstrip("\n")
+    if a.part:
+        parts = max(1, -(-len(data) // RELAY_PART_CHARS))
+        if a.part > parts:
+            return emit({"ok": False, "error": f"step {a.id} has {parts} part(s), not {a.part}"})
+        chunk = data[(a.part - 1) * RELAY_PART_CHARS:a.part * RELAY_PART_CHARS]
+        sys.stdout.write(f"SATORY-PART {a.part}/{parts} {posix_cksum(data.encode('utf-8'))}\n{chunk}\nSATORY-PART-END\n")
+        return
+    if len(data.encode("utf-8")) > RELAY_MAX_BYTES:
+        return emit({"ok": True, "relay_large": len(data.encode("utf-8"))})
     sys.stdout.write(out)
 
 
@@ -7493,6 +7513,7 @@ def main() -> None:
     s = sub.add_parser("wait")
     s.add_argument("id")
     s.add_argument("--timeout", type=int, default=540)
+    s.add_argument("--part", type=int, default=0, help="print part N of a large output (framed, with its cksum)")
     s = sub.add_parser("milestone-e2e", help="the whole e2e suite at every width at the end of a milestone (two levels)")
     s.add_argument("milestone")
     s = sub.add_parser("watch", help="the events of a running build, one line each, until stopped (for the Monitor)")

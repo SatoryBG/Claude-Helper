@@ -584,6 +584,10 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **2.0.2** - a large output of a build step (over 20 KB) reaches the workflow in framed parts checked by their
+  cksum (`satory wait <id> --part N`): Claude Code moves a long Bash result into a file, and the runner returned the
+  preview's note in place of the data - at 243 tasks `plan json --brief` came back with no task list and the build
+  stopped after a finished task (AGC-Documents-Signing, after T-243).
 - **2.0.1** - the documentation check accepts a changelog entry that names the task and was added earlier in the
   task (Dev often writes it in a round): before, the writer found nothing to add, the check saw no change in its own
   step and sent it again for nothing (AGC-Documents-Signing T-170, T-171).

@@ -550,7 +550,31 @@ let SH_SEQ = 0
 function captured(full, id) {
   const f = `${q(PROJECT)}/.satory/run/sh/${id}`
   return `mkdir -p ${q(PROJECT)}/.satory/run/sh && rm -f ${f}.* && echo $$ > ${f}.pid && { ${full}; } > ${f}.out 2> ${f}.err; ` +
-    `rc=$?; echo $rc > ${f}.done; cat ${f}.out; cat ${f}.err >&2; (exit $rc)`
+    `rc=$?; echo $rc > ${f}.done; if [ "$(wc -c < ${f}.out)" -gt ${RELAY_MAX_BYTES} ]; then echo '{"ok":true,"relay_large":true}'; ` +
+    `else cat ${f}.out; fi; cat ${f}.err >&2; (exit $rc)`
+}
+
+// A large output comes in framed parts from `satory wait <id> --part N` (see cmd_wait), each relayed by a runner,
+// and the whole is checked against its cksum: Claude Code moves a long Bash result into a file and the runner had
+// returned the preview's note in place of the data.
+const RELAY_MAX_BYTES = 20000
+async function readParts(id, label, phase) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let text = '', total = 1, sum = null, ok = true
+    for (let n = 1; n <= total && ok; n++) {
+      const r = await spawn('runner', runPrompt(`SATORY_RELAY=1 ${BIN} --project ${q(PROJECT)} wait ${id} --part ${n}`),
+        { phase, label: `satory ${label} part ${n}`, model: MODELS.runner, schema: RUN_SCHEMA })
+      const m = r && String(r.stdout).match(/SATORY-PART (\d+)\/(\d+) (\d+ \d+)\n([\s\S]*?)\nSATORY-PART-END/)
+      if (!m || Number(m[1]) !== n || (sum !== null && m[3] !== sum)) { ok = false; break }
+      total = Number(m[2]); sum = m[3]; text += m[4]
+    }
+    if (ok && cksum(utf8Bytes(text)) === sum) {
+      const res = parseOut(text)
+      if (res !== undefined) return res
+    }
+    log(`satory ${label}: a part of the large output did not come through exactly - reading it again`)
+  }
+  throw new Error(`satory ${label}: the large output did not come through whole in 3 attempts`)
 }
 
 // Waits for a captured step with `satory wait`, in calls short enough to never leave the foreground.
@@ -697,6 +721,7 @@ async function sh(cmd, { phase, label, note, long = false, waitCalls = WAIT_CALL
     const r = await spawn('runner', prompt, opts)
     let res = r ? parseOut(r.stdout) : undefined
     if (res === undefined && id) res = await collect(id, label || cmd, phase, waitCalls)
+    if (res && res.relay_large && id) res = await readParts(id, label || cmd, phase)
     // run again only when the command surely did not run, never twice: no result, or a negative exit code
     // with no JSON (no real exit code - the runner did not call Bash, e.g. it refused)
     const notRun = id ? res && res.wait === 'not_started' : !r || (res === undefined && r.exit_code < 0)
