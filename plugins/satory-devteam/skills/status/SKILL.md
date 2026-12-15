@@ -127,12 +127,15 @@ Talk to the user in the language they write in.
    from `$SATORY plan json`: every task that is not done - first the one in progress and those to do, in plan order, then the
    blocked ones (they do not run in the coming rounds), in plan order:
 
-   | # | Task | What it covers | Status | Waits for | Source |
-   |---|---|---|---|---|---|
-   | 1 | **T-052** | the title | in progress | - | the `source` field |
-   | 2 | **T-053** | … | to do | T-052 | Q-135 |
+   | # | Task | Milestone | What it covers | Status | Waits for | Source |
+   |---|---|---|---|---|---|---|
+   | 1 | **T-052** | M4 | the title | in progress | - | the `source` field |
+   | 2 | **T-053** | M4 | … | to do | T-052 | Q-135 |
 
-   - `#` counts from 1; the task id in bold; "What it covers" is the title;
+   - `#` counts from 1; the task id in bold; "Milestone" is the task's `milestone` (the user sees from it how the
+     remaining work is spread over the milestones); "What it covers" is the title;
+   - one row per task, never a range or a group of tasks in one row;
+   - above the table, one line with the remaining tasks per milestone (e.g. "D1: 18, D2: 13, D3: 14");
    - "Status": in progress, to do or blocked (blocked with its reason in a few words);
    - "Waits for": the `depends_on` tasks that are not done yet, or `-`;
    - "Source": the `source` field (the plan, a request, the review of a milestone, the questions).

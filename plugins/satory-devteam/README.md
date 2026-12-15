@@ -584,6 +584,9 @@ docs/QUESTIONS.md       questions for the user (generated from .satory/questions
 
 ## Changelog
 
+- **2.0.4** - the table of the remaining tasks in `/satory-devteam:status` has a "Milestone" column, one row per
+  task (never a range), and a line with the remaining tasks per milestone above it: without it the user could not
+  see how the work is spread over the milestones.
 - **2.0.3** - the parts of a large output are cut between two records (after a `},` that a `{` follows), never
   inside a word: a runner given a part that ended in the middle of a title completed it, the cksum failed three times
   and the build stopped.
